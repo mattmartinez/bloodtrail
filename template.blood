@@ -264,6 +264,14 @@ priv fn mask_atom(raw: str) -> str {
     s
 }
 
+priv fn push_collapsed_token(mut out: Vec<str>, move tok: str) {
+    if tok.is_empty() { return }
+    if !out.is_empty() && is_wildcard(tok) && out[out.len() - 1u64] == tok {
+        return
+    }
+    out.push(move tok)
+}
+
 pub fn tokenize_and_mask(msg: str) -> Vec<str> {
     let out: Vec<str> = []
     let cur = std.bytes.Bytes.new()
@@ -279,9 +287,7 @@ pub fn tokenize_and_mask(msg: str) -> Vec<str> {
                 cur.clear()
                 if tok_opt is .Some(tok) {
                     let m = mask_atom(tok)
-                    if !m.is_empty() {
-                        out.push(move m)
-                    }
+                    push_collapsed_token(mut out, move m)
                 }
             }
         } else {
@@ -292,9 +298,7 @@ pub fn tokenize_and_mask(msg: str) -> Vec<str> {
         let tok_opt: Option<str> = try { .Some(cur.to_str()?) } catch { std.Malformed { .. } => .None }
         if tok_opt is .Some(tok) {
             let m = mask_atom(tok)
-            if !m.is_empty() {
-                out.push(move m)
-            }
+            push_collapsed_token(mut out, move m)
         }
     }
     out
@@ -307,7 +311,8 @@ pub fn build_struct_key(rec: LogRecord) -> str {
 
 priv fn is_wildcard(tok: str) -> bool {
     tok == "<*>" || tok == "<NUM>" || tok == "<UUID>" || tok == "<IP>" ||
-        tok == "<HEX>" || tok == "<TS>" || tok == "<DUR>" || tok == "<SIZE>" || tok == "<PID>"
+        tok == "<HEX>" || tok == "<TS>" || tok == "<DUR>" || tok == "<SIZE>" ||
+        tok == "<PID>" || tok == "<ID>"
 }
 
 priv fn bucket_key(struct_key: str, tokens: [str]) -> str {

@@ -19,7 +19,7 @@ pub struct ServiceVolume {
     pub inc_lines: u64,
     pub base_rate_per_min: f64,
     pub inc_rate_per_min: f64,
-    pub volume_ratio: f64,
+    pub volume_ratio: Option<f64>,
     pub pipeline_caveat: str,
 }
 
@@ -52,7 +52,7 @@ pub struct ReceiptGroup {
     pub inc_count: u64,
     pub base_rate_per_min: f64,
     pub inc_rate_per_min: f64,
-    pub rate_ratio: f64,
+    pub rate_ratio: Option<f64>,
     pub baseline_agreement: str,
     pub first_seen_ts: str,
     pub last_seen_ts: str,
@@ -94,6 +94,7 @@ pub struct DiffConfig {
     pub baseline_secs_override: f64 = 0.0f64,
     pub incident_secs_override: f64 = 0.0f64,
     pub include_stable: bool = false,
+    pub timeline_order: bool = false,
 }
 
 priv struct GroupAccum {
@@ -223,6 +224,16 @@ priv fn cmp_receipts(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
     if a.template < b.template { return Ordering.Less }
     if a.template > b.template { return Ordering.Greater }
     Ordering.Equal
+}
+
+priv fn cmp_receipts_time(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
+    if !a.first_seen_ts.is_empty() && !b.first_seen_ts.is_empty() {
+        if a.first_seen_ts < b.first_seen_ts { return Ordering.Less }
+        if a.first_seen_ts > b.first_seen_ts { return Ordering.Greater }
+    }
+    if a.first_seen_line < b.first_seen_line { return Ordering.Less }
+    if a.first_seen_line > b.first_seen_line { return Ordering.Greater }
+    cmp_receipts(a, b)
 }
 
 pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: DiffConfig) -> DiffReport {
@@ -374,7 +385,13 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let il = svc_inc_total.get_cloned(s) ?? 0u64
         let br = bl.to_f64() / (total_base_secs / 60.0f64)
         let ir = il.to_f64() / (inc_secs / 60.0f64)
-        let vr = if br > 0.0f64 { ir / br } else if ir > 0.0f64 { 999.0f64 } else { 1.0f64 }
+        let vr: Option<f64> = if br > 0.0f64 {
+            .Some(round2(ir / br))
+        } else if ir > 0.0f64 {
+            .None
+        } else {
+            .Some(1.0f64)
+        }
         let cav = if bl >= 5u64 && il == 0u64 {
             "service_zero_logs_check_collector_or_replicas"
         } else if bl == 0u64 && il > 0u64 {
@@ -388,7 +405,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             inc_lines: il,
             base_rate_per_min: round2(br),
             inc_rate_per_min: round2(ir),
-            volume_ratio: round2(vr),
+            volume_ratio: vr,
             pipeline_caveat: cav,
         })
     }
@@ -408,13 +425,14 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         for bc in a.base_counts { sum_base += bc }
         let base_rate = sum_base.to_f64() / (total_base_secs / 60.0f64)
         let inc_rate = a.inc_count.to_f64() / (inc_secs / 60.0f64)
-        let rate_ratio = if base_rate > 0.0f64 {
-            inc_rate / base_rate
+        let ratio_opt: Option<f64> = if base_rate > 0.0f64 {
+            .Some(inc_rate / base_rate)
         } else if inc_rate > 0.0f64 {
-            999.0f64
+            .None
         } else {
-            1.0f64
+            .Some(1.0f64)
         }
+        let ratio_num = ratio_opt ?? 0.0f64
 
         // Count how many individual baselines agree with each classification.
         let agree_new: u64 = 0u64
@@ -449,12 +467,12 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             agreement = "$agree_new/$n_base"
             let ag_mult = 0.7f64 + 0.3f64 * (agree_new.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
             score = sev * (2.5f64 + approx_ln(1.0f64 + a.inc_count.to_f64())) * ag_mult
-        } else if sum_base > 0u64 && a.inc_count >= cfg.min_surge && rate_ratio >= cfg.surge_ratio {
+        } else if sum_base > 0u64 && a.inc_count >= cfg.min_surge && ratio_num >= cfg.surge_ratio {
             bucket = "surged"
             surge_cnt += 1u64
             agreement = "$agree_surge/$n_base"
             let ag_mult = 0.7f64 + 0.3f64 * (agree_surge.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
-            score = sev * approx_ln(1.0f64 + rate_ratio) * approx_ln(1.0f64 + a.inc_count.to_f64()) * ag_mult
+            score = sev * approx_ln(1.0f64 + ratio_num) * approx_ln(1.0f64 + a.inc_count.to_f64()) * ag_mult
         } else if sum_base >= cfg.min_quiet_base && base_rate > 0.0f64 && inc_rate <= base_rate * cfg.quiet_drop_ratio {
             bucket = "quiet"
             quiet_cnt += 1u64
@@ -516,7 +534,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             inc_count: a.inc_count,
             base_rate_per_min: round2(base_rate),
             inc_rate_per_min: round2(inc_rate),
-            rate_ratio: round2(rate_ratio),
+            rate_ratio: match ratio_opt { .Some(v) => .Some(round2(v)), .None => .None },
             baseline_agreement: agreement,
             first_seen_ts: first_ts,
             last_seen_ts: last_ts,
@@ -562,6 +580,10 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let item = g.clone()
         item.id = rid
         out_groups.push(move item)
+    }
+
+    if cfg.timeline_order {
+        out_groups.sort_by({ a, b => cmp_receipts_time(a, b) })
     }
 
     DiffReport {

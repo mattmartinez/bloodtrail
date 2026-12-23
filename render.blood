@@ -1,0 +1,103 @@
+namespace bloodtrail
+
+// Human-readable terminal formatter for DiffReport (--format text / --timeline).
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        let cut = s.floor_char_boundary(width)
+        return s[0..cut].clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let rem = width - s.len()
+    for _i in 0u64..rem {
+        b.push_byte(32u8)
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn fmt_ratio(r: Option<f64>) -> str {
+    match r {
+        .None => "new"
+        .Some(v) => "${v}x"
+    }
+}
+
+priv fn trunc_line(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = s.floor_char_boundary(max_len - 3u64)
+    let out = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+priv fn short_ts(ts: str) -> str {
+    if ts.is_empty() { return "-" }
+    // Trim nanosecond fraction ("2024-11-18T04:51:53.123456Z" -> "2024-11-18T04:51:53Z")
+    if ts.len() > 20u64 && ts.byte(19u64) == 46u8 {
+        let s = ts[0..19u64].clone()
+        s.push("Z")
+        return s
+    }
+    ts.clone()
+}
+
+pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
+    let out = std.bytes.Bytes.new()
+
+    // File summary header
+    let base_lines: u64 = 0u64
+    let inc_lines: u64 = 0u64
+    let inc_win = ""
+    for f in rep.files {
+        if f.role == "baseline" {
+            base_lines += f.total_lines
+        } else {
+            inc_lines += f.total_lines
+            if !f.min_ts.is_empty() && !f.max_ts.is_empty() {
+                inc_win = " (${f.min_ts} to ${f.max_ts})"
+            }
+        }
+    }
+    let s = rep.summary
+    let order_label = if timeline_order { "timeline" } else { "score" }
+    out.push_str("bloodtrail: baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
+    out.push_str("clusters=${s.total_clusters} (new=${s.new_groups}, surged=${s.surged_groups}, quiet=${s.quiet_groups}, stable=${s.stable_groups}) | sort=$order_label\n")
+
+    // Surface notable service-level volume caveats first.
+    let wrote_cav = false
+    for sv in rep.service_volumes {
+        if !sv.pipeline_caveat.is_empty() {
+            if !wrote_cav {
+                out.push_str("\nService caveats:\n")
+                wrote_cav = true
+            }
+            out.push_str("  ${sv.service}: base=${sv.base_lines} inc=${sv.inc_lines} (${sv.pipeline_caveat})\n")
+        }
+    }
+
+    if rep.groups.is_empty() {
+        out.push_str("\nNo anomalous groups matched current thresholds.\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+    }
+
+    out.push_str("\n")
+    let hdr = "${pad_right("ID", 4u64)} ${pad_right("BUCKET", 6u64)} ${pad_right("FIRST_TS", 20u64)} ${pad_right("LINE", 6u64)} ${pad_right("SERVICE", 20u64)} ${pad_right("LVL", 5u64)} ${pad_right("COUNT", 11u64)} ${pad_right("RATIO", 7u64)} TEMPLATE\n"
+    out.push_str(hdr)
+    out.push_str("------------------------------------------------------------------------------------------------------------\n")
+
+    for g in rep.groups {
+        let ts_col = short_ts(g.first_seen_ts)
+        let line_col = "${g.first_seen_line}"
+        let cnt_col = "${g.base_count}->${g.inc_count}"
+        let rat_col = fmt_ratio(g.rate_ratio)
+        let tmpl = trunc_line(g.template, 78u64)
+        let row = "${pad_right(g.id, 4u64)} ${pad_right(g.bucket, 6u64)} ${pad_right(ts_col, 20u64)} ${pad_right(line_col, 6u64)} ${pad_right(g.service, 20u64)} ${pad_right(g.level, 5u64)} ${pad_right(cnt_col, 11u64)} ${pad_right(rat_col, 7u64)} $tmpl\n"
+        out.push_str(row)
+        if !g.silence_caveat.is_empty() {
+            out.push_str("     caveat: ${g.silence_caveat}\n")
+        }
+    }
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+}

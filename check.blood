@@ -48,7 +48,7 @@ pub struct TimelineEntry {
     pub level: str,
     pub base_count: u64,
     pub inc_count: u64,
-    pub rate_ratio: f64,
+    pub rate_ratio: Option<f64>,
     pub first_line: u64,
     pub template: str,
 }

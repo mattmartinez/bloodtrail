@@ -218,11 +218,15 @@ priv fn is_continuation_line(raw: str) -> bool {
 priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
     if !error_type.is_empty() { return "error" }
     let low = std.text.ascii_lower_str(msg.trim())
-    if low.starts_with("fatal:") || low.starts_with("panic:") || low.starts_with("crit:") || low.contains("out of memory") {
+    if low.starts_with("fatal:") || low.starts_with("panic:") || low.starts_with("crit:") ||
+        low.contains("out of memory") || low.contains("oomkilled") {
         return "fatal"
     }
     if low.starts_with("severe:") || low.starts_with("error:") || low.starts_with("err:") ||
-        low.contains("rpc error:") || low.contains("exception ") || low.starts_with("fail:") {
+        low.starts_with("fail:") || low.starts_with("failed to ") ||
+        low.contains("rpc error:") || low.contains("exception:") || low.contains("exception ") ||
+        low.contains("request error") || low.contains("context deadline exceeded") ||
+        low.contains("connection refused") {
         return "error"
     }
     if low.starts_with("warn:") || low.starts_with("warning:") {

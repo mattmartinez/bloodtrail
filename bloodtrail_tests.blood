@@ -259,20 +259,27 @@ test "folds real redis pid/time tokens and dynamic url path ids" {
 
 test "infers error severity from blank-level messages and masks uppercase product ids" {
     let base = """
-{"ts":"2026-12-23T13:00:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 2ZYFJ3GM2N"}
-{"ts":"2026-12-23T13:01:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 6E92ZMYYFZ"}
+{"ts":"2026-12-23T13:00:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 2ZYFJ3GM2N 6E92ZMYYFZ"}
+{"ts":"2026-12-23T13:01:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 6E92ZMYYFZ 2ZYFJ3GM2N OLJCESPC7Z 1YMWWN1N4O"}
 """
     let inc = """
 {"ts":"2026-12-23T14:00:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= OLJCESPC7Z"}
-{"ts":"2026-12-23T14:01:00Z","service":"adservice","level":"","msg":"SEVERE: Exception while executing runnable io.grpc.StatusRuntimeException"}
+{"ts":"2026-12-23T14:01:00Z","service":"adservice","level":"","msg":"java.lang.NullPointerException: Cannot invoke Collection.toArray"}
+{"ts":"2026-12-23T14:02:00Z","service":"frontend","level":"","msg":"failed to retrieve ads"}
 """
     let rep = run_diff(
         [parse_ndjson_content("b.ndjson", base)],
         parse_ndjson_content("i.ndjson", inc),
-        DiffConfig {},
+        DiffConfig { timeline_order: true },
     )
-    assert rep.summary.new_groups == 1u64
+    assert rep.summary.new_groups == 2u64
     assert rep.summary.stable_groups == 1u64
     assert rep.groups[0u64].service == "adservice"
     assert rep.groups[0u64].level == "error"
+    assert rep.groups[0u64].rate_ratio is .None
+    assert rep.groups[1u64].service == "frontend"
+    assert rep.groups[1u64].level == "error"
+    let txt = render_text_report(rep, true)
+    assert txt.contains("sort=timeline")
+    assert txt.contains("new")
 }

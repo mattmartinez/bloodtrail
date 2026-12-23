@@ -57,6 +57,8 @@ Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitign
 | `--baseline-secs <F>` | auto | Override the baseline window duration in seconds. |
 | `--incident-secs <F>` | auto | Override the incident window duration in seconds. |
 | `--include-stable` | off | Include non-anomalous groups in the JSON output. |
+| `-f`, `--format <json\|text>` | `json` | Output format. Use `json` for scripts and agents, or `text` for terminal tables. |
+| `--timeline` | off | Sort output groups chronologically by first-seen timestamp. |
 | `--compact` | off | Output single-line JSON instead of formatted JSON. |
 
 ## Check structured claims against receipts

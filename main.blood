@@ -21,6 +21,8 @@ priv fn usage_text() -> str {
       --baseline-secs <F>        Override baseline window duration in seconds
       --incident-secs <F>        Override incident window duration in seconds
       --include-stable           Include stable (non-anomalous) groups in output
+      --format <json|text>       Output format (default: json)
+      --timeline                 Sort output groups chronologically by first seen time
       --compact                  Emit single-line JSON instead of pretty-printed JSON
       -h, --help                 Show this help
     """
@@ -125,6 +127,7 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let inc_path = ""
     let cfg = DiffConfig {}
     let compact = false
+    let format = "json"
     let i: u64 = 0u64
 
     while i < args.len() {
@@ -186,6 +189,18 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         } else if a == "--include-stable" {
             cfg.include_stable = true
             i += 1u64
+        } else if a == "--timeline" {
+            cfg.timeline_order = true
+            i += 1u64
+        } else if a == "--format" || a == "-f" {
+            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
+            let fv = args[i + 1u64].clone()
+            if fv != "json" && fv != "text" {
+                write_err("invalid --format '$fv' (expected json or text)")
+                return 2u8
+            }
+            format = fv
+            i += 2u64
         } else if a == "--compact" {
             compact = true
             i += 1u64
@@ -215,8 +230,13 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let inc_parsed = parse_ndjson_content(inc_path, inc_txt)
 
+    let timeline_order = cfg.timeline_order
     let report = run_diff(baselines, inc_parsed, cfg)
-    let out = encode_out(report, compact)
+    let out = if format == "text" {
+        render_text_report(report, timeline_order)
+    } else {
+        encode_out(report, compact)
+    }
     let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
     0u8
 }
