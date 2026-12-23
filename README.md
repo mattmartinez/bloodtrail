@@ -64,6 +64,7 @@ Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitign
 | `-b`, `--baseline <FILE>` | required | Baseline log file. Repeat this flag to compare against multiple baselines. |
 | `-i`, `--incident <FILE>` | required | Incident log file. |
 | `-f`, `--format <json\|text\|story>` | `json` | Output format. |
+| `--color <auto\|always\|never>` | `auto` | Enable ANSI color for `story` and `text` on a terminal. Honors `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR=0`, and `TERM=dumb`. |
 | `--timeline` | off | Sort output groups chronologically by event time. |
 | `--top <N>` | `40` | Maximum number of receipt groups to output. |
 | `--min-new <N>` | `1` | Minimum incident lines required for the `new` bucket. |
@@ -74,6 +75,20 @@ Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitign
 | `--incident-secs <F>` | auto | Override the incident window duration in seconds. |
 | `--include-stable` | off | Include non-anomalous groups in the JSON output. |
 | `--compact` | off | Output single-line JSON instead of formatted JSON. |
+
+### Terminal colors
+
+When stdout is a terminal, `--format story` and `--format text` emit ANSI color automatically. Piped output stays plain text unless you pass `--color always`. `--format json` is always plain text.
+
+| Color | Meaning |
+|---|---|
+| Bold red | `fatal`, `crit`, `critical`, `panic`, `emerg`, and `alert` levels, error counts, and the `LOUDEST` label when errors lead |
+| Red | `error` and `severe` messages, and the active error footer |
+| Yellow | `warn` messages, quiet and surged changes, `absent` timestamps, caveats, and `DOESN'T LINE UP` mismatches |
+| Bold white | Service names, the `CHANGED FIRST` summary, and `text` table headers, IDs, and counts |
+| White | `info` and `debug` message text such as restart bursts |
+| Cyan | Relative offsets, timestamps, the `CHANGED FIRST` label, and `new` buckets and ratios |
+| Dim gray | Receipt IDs in `story`, line numbers, `NOT SHOWN`, `NOT CHECKED`, and `stable` rows |
 
 ## Check structured claims against receipts
 

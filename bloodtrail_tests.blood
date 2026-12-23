@@ -143,7 +143,7 @@ test "claim checker catches bad counts, unknown IDs, and unmentioned high anomal
 }
 
 test "cli works hermetically with MemFs" {
-    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.write_text("base.ndjson", "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")?
         std.sys.write_text("inc.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"timeout\"}\n")?
         let rc = run_cli(["--baseline", "base.ndjson", "--incident", "inc.ndjson", "--compact"])
@@ -276,7 +276,7 @@ test "infers error severity from blank-level messages and masks uppercase produc
     assert rep.groups[0u64].rate_ratio is .None
     assert rep.groups[1u64].service == "frontend"
     assert rep.groups[1u64].level == "error"
-    let txt = render_text_report(rep, true)
+    let txt = render_text_report(rep, TextRenderOptions { timeline_order: true, color: false })
     assert txt.contains("sort=timeline")
     assert txt.contains("new")
 }
@@ -347,7 +347,7 @@ test "story card folds bursts, reports pre-error mismatch, and omits forbidden w
         parse_ndjson_content("i.ndjson", inc),
         DiffConfig {},
     )
-    let card = render_story_report(rep)
+    let card = render_story_report(rep, false)
     let low = std.text.ascii_lower_str(card)
     assert card.contains("CHANGED FIRST")
     assert card.contains("LOUDEST")
@@ -355,4 +355,98 @@ test "story card folds bursts, reports pre-error mismatch, and omits forbidden w
     assert card.contains("NOT CHECKED      deploys, metrics, traces")
     assert !low.contains("verified")
     assert !low.contains("root cause")
+}
+
+priv fn has_ansi(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) == 27u8 && i + 1u64 < n && s.byte(i + 1u64) == 91u8 {
+            return true
+        }
+    }
+    false
+}
+
+test "color mode respects tty, env vars, explicit flags, and keeps json plain" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("b.ndjson", "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")?
+        std.sys.write_text("i.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n")?
+
+        std.sys.Stdio.Capture.set_tty(false)
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        let piped = std.sys.Stdio.Capture.stdout_text()?
+        assert !has_ansi(piped)
+        assert piped.contains("CHANGED FIRST")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Stdio.Capture.set_tty(true)
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        let tty_out = std.sys.Stdio.Capture.stdout_text()?
+        assert has_ansi(tty_out)
+        assert !std.text.ascii_lower_str(tty_out).contains("verified")
+        assert !std.text.ascii_lower_str(tty_out).contains("root cause")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.Env.Test.set("NO_COLOR", "1")
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        assert !has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story", "--color=always"]) == 0u8
+        assert has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.unset("NO_COLOR")
+
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        assert !has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.unset("TERM")
+
+        std.sys.Env.Test.set("CLICOLOR", "0")
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        assert !has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.unset("CLICOLOR")
+
+        std.sys.Stdio.Capture.set_tty(false)
+        std.sys.Env.Test.set("FORCE_COLOR", "1")
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "story"]) == 0u8
+        assert has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Env.Test.unset("FORCE_COLOR")
+
+        std.sys.Env.Test.set("CLICOLOR_FORCE", "1")
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "text"]) == 0u8
+        assert has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "text", "--color", "never"]) == 0u8
+        assert !has_ansi(std.sys.Stdio.Capture.stdout_text()?)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "json", "--color", "always"]) == 0u8
+        let json_out = std.sys.Stdio.Capture.stdout_text()?
+        assert !has_ansi(json_out)
+        let _decoded = std.json.decode<DiffReport>(json_out)?
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--color", "bogus"]) == 2u8
+    }
+}
+
+test "story header keeps ellipsis and spacing intact for long service names" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"emailservice","level":"info","msg":"ok"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"emailservice","level":"error","msg":"A request to send order confirmation failed unexpectedly"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig {},
+    )
+    let card = render_story_report(rep, false)
+    assert card.contains("CHANGED FIRST  emailservice: A request to send order ...  LOUDEST  emailservice, 1 error")
 }

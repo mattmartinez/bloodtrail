@@ -20,6 +20,7 @@ priv fn usage_text() -> str {
       --incident-secs <F>        Override incident window duration in seconds
       --include-stable           Include stable (non-anomalous) groups in output
       --format <json|text|story> Output format (default: json)
+      --color <auto|always|never> ANSI color for story and text (default: auto)
       --timeline                 Sort output groups chronologically by event time
       --compact                  Emit single-line JSON instead of pretty-printed JSON
       -h, --help                 Show this help
@@ -41,7 +42,11 @@ priv fn encode_out<T: std.Json>(val: T, compact: bool) -> str {
     s
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn parse_color_mode(v: str) -> Option<std.sys.ColorMode> {
+    try { .Some(std.sys.ColorMode.parse(v)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.is_empty() || args[0u64] == "-h" || args[0u64] == "--help" {
         let write_ok = try {
             std.sys.Stdio.write_out(usage_text())?
@@ -120,12 +125,13 @@ priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if ok { 0u8 } else { 1u8 }
 }
 
-priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let base_paths: Vec<str> = []
     let inc_path = ""
     let cfg = DiffConfig {}
     let compact = false
     let format = "json"
+    let color_mode = std.sys.ColorMode.Auto
     let i: u64 = 0u64
 
     while i < args.len() {
@@ -199,6 +205,22 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             format = fv
             i += 2u64
+        } else if a == "--color" {
+            if i + 1u64 >= args.len() { write_err("missing value for --color"); return 2u8 }
+            let .Some(cm) = parse_color_mode(args[i + 1u64]) else {
+                write_err("invalid --color '${args[i + 1u64]}' (expected auto, always, or never)")
+                return 2u8
+            }
+            color_mode = cm
+            i += 2u64
+        } else if a.starts_with("--color=") {
+            let cv = a[8u64..a.len()]
+            let .Some(cm) = parse_color_mode(cv) else {
+                write_err("invalid --color '$cv' (expected auto, always, or never)")
+                return 2u8
+            }
+            color_mode = cm
+            i += 1u64
         } else if a == "--compact" {
             compact = true
             i += 1u64
@@ -230,10 +252,11 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     let timeline_order = cfg.timeline_order
     let report = run_diff(baselines, inc_parsed, cfg)
+    let use_color = resolve_color(color_mode)
     let out = if format == "story" {
-        render_story_report(report)
+        render_story_report(report, use_color)
     } else if format == "text" {
-        render_text_report(report, timeline_order)
+        render_text_report(report, TextRenderOptions { timeline_order, color: use_color })
     } else {
         encode_out(report, compact)
     }

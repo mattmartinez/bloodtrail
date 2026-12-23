@@ -1,5 +1,83 @@
 namespace bloodtrail
 
+@derive(Copy)
+pub struct TextRenderOptions {
+    pub timeline_order: bool = false,
+    pub color: bool = false,
+}
+
+priv fn env_flag_enabled(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(v) {
+        return v != "0"
+    }
+    false
+}
+
+pub fn resolve_color(mode: std.sys.ColorMode) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    match mode {
+        .Always => true
+        .Never => false
+        .Auto => {
+            if std.sys.Env.var_non_empty("NO_COLOR") is .Some(_) {
+                return false
+            }
+            if env_flag_enabled("FORCE_COLOR") || env_flag_enabled("CLICOLOR_FORCE") {
+                return true
+            }
+            if (std.sys.Env.var("CLICOLOR") ?? "") == "0" {
+                return false
+            }
+            if (std.sys.Env.var("TERM") ?? "") == "dumb" {
+                return false
+            }
+            std.sys.Stdio.is_tty(1i32)
+        }
+    }
+}
+
+priv fn paint(s: str, code: str, enabled: bool) -> str {
+    if !enabled || s.is_empty() || code.is_empty() { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len() + code.len() + 7u64)
+    b.push_byte(27u8)
+    b.push_str("[")
+    b.push_str(code)
+    b.push_str("m")
+    b.push_str(s)
+    b.push_byte(27u8)
+    b.push_str("[0m")
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn beat_desc_color(level: str, bucket: str) -> str {
+    let p = level_priority(level)
+    if p >= 4u64 { return "1;31" }
+    if p == 3u64 { return "31" }
+    if bucket == "quiet" || bucket == "surged" || p == 2u64 { return "33" }
+    ""
+}
+
+priv fn beat_count_color(level: str, bucket: str) -> str {
+    let p = level_priority(level)
+    if p >= 3u64 { return "1;31" }
+    if bucket == "surged" || p == 2u64 { return "1;33" }
+    "1"
+}
+
+priv fn table_level_color(level: str) -> str {
+    let p = level_priority(level)
+    if p >= 4u64 { return "1;31" }
+    if p == 3u64 { return "31" }
+    if p == 2u64 { return "33" }
+    "2"
+}
+
+priv fn table_bucket_color(bucket: str) -> str {
+    if bucket == "new" { return "36" }
+    if bucket == "surged" || bucket == "quiet" { return "33" }
+    if bucket == "stable" { return "2" }
+    ""
+}
+
 priv struct StoryBeat {
     pub start_ns: Option<i64>,
     pub end_ns: Option<i64>,
@@ -197,7 +275,7 @@ priv fn format_beat_desc(b: StoryBeat) -> str {
     trunc_line(b.headline, 54u64)
 }
 
-pub fn render_story_report(rep: DiffReport) -> str {
+pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let out = std.bytes.Bytes.new()
     let anomalies: Vec<ReceiptGroup> = []
     for g in rep.groups {
@@ -207,10 +285,10 @@ pub fn render_story_report(rep: DiffReport) -> str {
     }
 
     if anomalies.is_empty() {
-        out.push_str("CHANGED FIRST  none\n")
-        out.push_str("LOUDEST        none\n\n")
+        out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
+        out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
         out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
-        out.push_str("\nNOT CHECKED    deploys, metrics, traces\n")
+        out.push_str("\n${paint("NOT CHECKED    deploys, metrics, traces", "2", color)}\n")
         return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
     }
 
@@ -272,13 +350,31 @@ pub fn render_story_report(rep: DiffReport) -> str {
     }
 
     let first_beat = beats[0u64].clone()
-    let first_label = "${first_beat.service}: ${trunc_line(first_beat.headline, 30u64)}"
+    let first_label = trunc_line("${first_beat.service}: ${first_beat.headline}", 41u64)
     let loud_label = if loudest.bucket == "quiet" {
         "${loudest.service}, quiet (${loudest.base_count}->${loudest.inc_count})"
     } else {
         "${loudest.service}, ${loudest.inc_count} ${loudest.level}"
     }
-    out.push_str("CHANGED FIRST  ${pad_right(first_label, 42u64)} LOUDEST  $loud_label\n\n")
+    let loud_hdr_code = if level_priority(loudest.level) >= 3u64 {
+        "1;31"
+    } else if loudest.bucket == "quiet" || level_priority(loudest.level) == 2u64 {
+        "1;33"
+    } else {
+        "1;36"
+    }
+    let loud_val_code = if level_priority(loudest.level) >= 3u64 {
+        "31"
+    } else if loudest.bucket == "quiet" || level_priority(loudest.level) == 2u64 {
+        "33"
+    } else {
+        ""
+    }
+    let first_hdr = paint("CHANGED FIRST", "1;36", color)
+    let first_val = paint(pad_right(first_label, 42u64), "1", color)
+    let loud_hdr = paint("LOUDEST", loud_hdr_code, color)
+    let loud_val = paint(loud_label, loud_val_code, color)
+    out.push_str("$first_hdr  $first_val $loud_hdr  $loud_val\n\n")
 
     let shown_beats: Vec<StoryBeat> = []
     let not_shown_ids: Vec<str> = []
@@ -336,7 +432,17 @@ pub fn render_story_report(rep: DiffReport) -> str {
         let cnt = if b.bucket == "quiet" || b.is_one_off_burst { "" } else { "${b.primary_count}" }
         let id_col = fmt_id_list(b.ids.view_of())
         let line_col = if b.first_line > 0u64 { "L${b.first_line}" } else { "-" }
-        out.push_str("${pad_right(off, 7u64)} ${pad_right(b.service, 18u64)} ${pad_right(desc, 54u64)} ${pad_left(cnt, 6u64)}  ${pad_right(id_col, 9u64)} $line_col\n")
+        let off_s = paint(pad_right(off, 7u64), if off == "absent" { "33" } else { "36" }, color)
+        let svc_s = paint(pad_right(b.service, 18u64), "1", color)
+        let desc_s = paint(pad_right(desc, 54u64), beat_desc_color(b.level, b.bucket), color)
+        let cnt_s = if cnt.is_empty() {
+            pad_left(cnt, 6u64)
+        } else {
+            paint(pad_left(cnt, 6u64), beat_count_color(b.level, b.bucket), color)
+        }
+        let id_s = paint(pad_right(id_col, 9u64), "2", color)
+        let line_s = paint(line_col, "2", color)
+        out.push_str("$off_s $svc_s $desc_s $cnt_s  $id_s $line_s\n")
         if b.still_active && level_priority(b.level) >= 3u64 {
             active_err_beats += 1u64
         }
@@ -348,23 +454,25 @@ pub fn render_story_report(rep: DiffReport) -> str {
         } else {
             "errors still active when the log ends"
         }
-        out.push_str("                           $active_note\n")
+        out.push_str("                           ${paint(active_note, "31", color)}\n")
     }
 
     out.push_str("\n")
     for mm in rep.mismatches {
-        out.push_str("DOESN'T LINE UP  $mm\n")
+        out.push_str("${paint("DOESN'T LINE UP", "1;33", color)}  ${paint(mm, "33", color)}\n")
     }
     if !not_shown_ids.is_empty() {
         let joined = std.text.join(not_shown_ids, ", ")
-        out.push_str("NOT SHOWN        $joined\n")
+        out.push_str("${paint("NOT SHOWN        $joined", "2", color)}\n")
     }
-    out.push_str("NOT CHECKED      deploys, metrics, traces\n")
+    out.push_str("${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
 
     try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
 }
 
-pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
+pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
+    let timeline_order = opts.timeline_order
+    let color = opts.color
     let out = std.bytes.Bytes.new()
 
     let base_lines: u64 = 0u64
@@ -382,17 +490,23 @@ pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
     }
     let s = rep.summary
     let order_label = if timeline_order { "timeline" } else { "score" }
-    out.push_str("bloodtrail: baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
-    out.push_str("clusters=${s.total_clusters} (new=${s.new_groups}, surged=${s.surged_groups}, quiet=${s.quiet_groups}, stable=${s.stable_groups}) | sort=$order_label\n")
+    let title = paint("bloodtrail:", "1", color)
+    let new_s = paint("new=${s.new_groups}", "36", color)
+    let surged_s = paint("surged=${s.surged_groups}", "33", color)
+    let quiet_s = paint("quiet=${s.quiet_groups}", "33", color)
+    let stable_s = paint("stable=${s.stable_groups}", "2", color)
+    out.push_str("$title baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
+    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s, $stable_s) | sort=$order_label\n")
 
     let wrote_cav = false
     for sv in rep.service_volumes {
         if !sv.pipeline_caveat.is_empty() {
             if !wrote_cav {
-                out.push_str("\nService caveats:\n")
+                out.push_str("\n${paint("Service caveats:", "1;33", color)}\n")
                 wrote_cav = true
             }
-            out.push_str("  ${sv.service}: base=${sv.base_lines} inc=${sv.inc_lines} (${sv.pipeline_caveat})\n")
+            let cav_line = "${sv.service}: base=${sv.base_lines} inc=${sv.inc_lines} (${sv.pipeline_caveat})"
+            out.push_str("  ${paint(cav_line, "33", color)}\n")
         }
     }
 
@@ -402,9 +516,9 @@ pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
     }
 
     out.push_str("\n")
-    let hdr = "${pad_right("ID", 4u64)} ${pad_right("BUCKET", 6u64)} ${pad_right("EVENT_TS", 20u64)} ${pad_right("LINE", 6u64)} ${pad_right("SERVICE", 20u64)} ${pad_right("LVL", 5u64)} ${pad_right("COUNT", 11u64)} ${pad_right("RATIO", 7u64)} TEMPLATE\n"
-    out.push_str(hdr)
-    out.push_str("------------------------------------------------------------------------------------------------------------\n")
+    let hdr = "${pad_right("ID", 4u64)} ${pad_right("BUCKET", 6u64)} ${pad_right("EVENT_TS", 20u64)} ${pad_right("LINE", 6u64)} ${pad_right("SERVICE", 20u64)} ${pad_right("LVL", 5u64)} ${pad_right("COUNT", 11u64)} ${pad_right("RATIO", 7u64)} TEMPLATE"
+    out.push_str("${paint(hdr, "1", color)}\n")
+    out.push_str("${paint("------------------------------------------------------------------------------------------------------------", "2", color)}\n")
 
     for g in rep.groups {
         let ts_col = if g.event_ts.is_empty() { "absent" } else { short_ts(g.event_ts) }
@@ -412,10 +526,30 @@ pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
         let cnt_col = "${g.base_count}->${g.inc_count}"
         let rat_col = fmt_ratio(g.rate_ratio)
         let tmpl = trunc_line(g.template, 78u64)
-        let row = "${pad_right(g.id, 4u64)} ${pad_right(g.bucket, 6u64)} ${pad_right(ts_col, 20u64)} ${pad_right(line_col, 6u64)} ${pad_right(g.service, 20u64)} ${pad_right(g.level, 5u64)} ${pad_right(cnt_col, 11u64)} ${pad_right(rat_col, 7u64)} $tmpl\n"
-        out.push_str(row)
+        let id_s = paint(pad_right(g.id, 4u64), "1", color)
+        let bkt_s = paint(pad_right(g.bucket, 6u64), table_bucket_color(g.bucket), color)
+        let ts_s = paint(pad_right(ts_col, 20u64), if ts_col == "absent" { "33" } else { "36" }, color)
+        let line_s = paint(pad_right(line_col, 6u64), "2", color)
+        let svc_s = paint(pad_right(g.service, 20u64), "1", color)
+        let lvl_s = paint(pad_right(g.level, 5u64), table_level_color(g.level), color)
+        let cnt_s = paint(pad_right(cnt_col, 11u64), "1", color)
+        let rat_code = if g.rate_ratio is .None {
+            "36"
+        } else if g.bucket == "surged" || g.bucket == "quiet" {
+            "33"
+        } else {
+            "2"
+        }
+        let rat_s = paint(pad_right(rat_col, 7u64), rat_code, color)
+        let tmpl_code = if g.bucket == "stable" {
+            "2"
+        } else {
+            beat_desc_color(g.level, g.bucket)
+        }
+        let tmpl_s = paint(tmpl, tmpl_code, color)
+        out.push_str("$id_s $bkt_s $ts_s $line_s $svc_s $lvl_s $cnt_s $rat_s $tmpl_s\n")
         if !g.silence_caveat.is_empty() {
-            out.push_str("     caveat: ${g.silence_caveat}\n")
+            out.push_str("     ${paint("caveat: ${g.silence_caveat}", "33", color)}\n")
         }
     }
 
