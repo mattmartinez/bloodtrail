@@ -478,34 +478,88 @@ test "newest-first logs pair first and last lines with their timestamps" {
     assert g.last_seen_before_end_secs == .Some(0i64)
 }
 
-test "python error types and tracebacks infer error level without matching error: nil" {
+test "python error types and tracebacks infer error level without false positives" {
     let base = """
-{"ts":"2026-12-23T13:00:00Z","service":"emailservice","level":"","msg":"status error: nil"}
+{"ts":"2026-12-23T13:00:00Z","service":"emailservice","level":"","msg":"ok"}
 """
     let inc = """
-{"ts":"2026-12-23T14:00:00Z","service":"emailservice","level":"","msg":"status error: nil"}
-{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"","msg":"Traceback (most recent call last):"}
-{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"","msg":"AttributeError: _Server object has no attribute Check"}
-{"ts":"2026-12-23T14:00:02Z","service":"emailservice","level":"","msg":"TypeError: missing 1 required positional argument"}
+{"ts":"2026-12-23T14:00:00Z","service":"emailservice","level":"","msg":"last_error: nil"}
+{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"","msg":"previous_error: none"}
+{"ts":"2026-12-23T14:00:02Z","service":"emailservice","level":"","msg":"traceback collection enabled"}
+{"ts":"2026-12-23T14:00:03Z","service":"emailservice","level":"","msg":"traceback logging disabled"}
+{"ts":"2026-12-23T14:00:04Z","service":"emailservice","level":"","msg":"exception handler registered"}
+{"ts":"2026-12-23T14:00:05Z","service":"emailservice","level":"","msg":"request error rate 0.0 percent"}
+{"ts":"2026-12-23T14:00:06Z","service":"emailservice","level":"","msg":"Traceback (most recent call last):"}
+{"ts":"2026-12-23T14:00:07Z","service":"emailservice","level":"","msg":"AttributeError: _Server object has no attribute Check"}
+{"ts":"2026-12-23T14:00:08Z","service":"emailservice","level":"","msg":"TypeError: missing 1 required positional argument"}
+{"ts":"2026-12-23T14:00:09Z","service":"emailservice","level":"","msg":"last_error: connection reset"}
 """
     let rep = run_diff(
         [parse_ndjson_content("b.ndjson", base)],
         parse_ndjson_content("i.ndjson", inc),
-        DiffConfig { include_stable: true },
+        DiffConfig {},
     )
     let err_count: u64 = 0u64
-    let saw_nil_info = false
+    let info_count: u64 = 0u64
     for g in rep.groups {
-        if g.bucket == "new" {
-            assert g.level == "error"
+        if g.level == "error" {
             err_count += 1u64
-        } else if g.template.contains("nil") {
-            assert g.level == "info"
-            saw_nil_info = true
+        } else if g.level == "info" {
+            info_count += 1u64
         }
     }
-    assert err_count == 3u64
-    assert saw_nil_info
+    assert err_count == 4u64
+    assert info_count == 6u64
+}
+
+test "story keeps 2x errors visible, preserves changed first and row order, and appends burst tail" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"api","level":"info","msg":"ok"}
+"""
+    let inc22 = """
+{"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"ok"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"cache warmer began cycle"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"cache warmer began cycle"}
+{"ts":"2026-12-23T14:00:11Z","service":"payments","level":"error","msg":"payment ledger write rejected"}
+{"ts":"2026-12-23T14:00:11Z","service":"payments","level":"error","msg":"payment ledger write rejected"}
+{"ts":"2026-12-23T14:00:13Z","service":"adservice","level":"info","msg":"Stats enabled"}
+{"ts":"2026-12-23T14:00:14Z","service":"adservice","level":"info","msg":"Ad Service started listening on 9555"}
+"""
+    let rep22 = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc22),
+        DiffConfig {},
+    )
+    let card22 = render_story_report(rep22, false)
+    assert card22.contains("payment ledger write rejected")
+    assert card22.contains("(last: Ad Service started listening on <NUM>)")
+
+    let inc33 = """
+{"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"ok"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
+{"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
+{"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
+{"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
+{"ts":"2026-12-23T14:00:12Z","service":"payments","level":"warn","msg":"slow upstream poll"}
+"""
+    let rep33 = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc33),
+        DiffConfig {},
+    )
+    let card33 = render_story_report(rep33, false)
+    assert card33.contains("CHANGED FIRST  payments: starting batch worker")
+    let lines33 = card33.lines()
+    let row12: u64 = 0u64
+    let row14: u64 = 0u64
+    for i in 0u64..lines33.len() {
+        if lines33[i].starts_with("+0:12") { row12 = i }
+        if lines33[i].starts_with("+0:14") { row14 = i }
+    }
+    assert row12 > 0u64
+    assert row14 > row12
 }
 
 test "story preserves receipt integrity, interleaving, top earliest anomaly, rates, and exact tail time" {

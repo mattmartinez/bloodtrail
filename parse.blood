@@ -211,6 +211,21 @@ priv fn is_continuation_line(raw: str) -> bool {
     t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):")
 }
 
+priv fn is_empty_error_value(after_colon: str) -> bool {
+    let trimmed = after_colon.trim()
+    if trimmed.is_empty() { return true }
+    let end = for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == 32u8 || ch == 9u8 || ch == 44u8 || ch == 59u8 || ch == 125u8 || ch == 93u8 || ch == 41u8 {
+            break i
+        }
+    } else {
+        trimmed.len()
+    }
+    let tok = trimmed[0u64..end]
+    tok == "nil" || tok == "<nil>" || tok == "none" || tok == "null" || tok == "false" || tok == "0" || tok == "\"\""
+}
+
 priv fn has_typed_error_colon(low: str) -> bool {
     let n = low.len()
     if n < 7u64 { return false }
@@ -223,11 +238,18 @@ priv fn has_typed_error_colon(low: str) -> bool {
             low.byte(i + 5u64) == 58u8 {
             let prev = low.byte(i - 1u64)
             if (prev >= 97u8 && prev <= 122u8) || prev == 95u8 {
-                return true
+                if !is_empty_error_value(low[(i + 6u64)..n]) {
+                    return true
+                }
             }
         }
     }
     false
+}
+
+priv fn has_request_error_phrase(low: str) -> bool {
+    low == "request error" || low.starts_with("request error:") ||
+        low.ends_with(" request error") || low.contains("request error:")
 }
 
 priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
@@ -237,12 +259,15 @@ priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
         low.contains("out of memory") || low.contains("oomkilled") {
         return "fatal"
     }
-    if low.starts_with("severe:") || low.starts_with("error:") || low.starts_with("err:") ||
+    let starts_err = (low.starts_with("error:") && !is_empty_error_value(low[6u64..low.len()])) ||
+        (low.starts_with("err:") && !is_empty_error_value(low[4u64..low.len()]))
+    if low.starts_with("severe:") || starts_err ||
         low.starts_with("fail:") || low.starts_with("failed to ") ||
-        low.contains("rpc error:") || low.contains("exception:") || low.contains("exception ") ||
-        low.contains("traceback") || has_typed_error_colon(low) ||
-        low.contains("request error") || low.contains("context deadline exceeded") ||
-        low.contains("connection refused") {
+        low.contains("rpc error:") || low.contains("exception:") ||
+        low.contains("exception in ") || low.contains("exception while ") ||
+        low.contains("traceback (most recent call last)") || low.starts_with("traceback:") ||
+        has_typed_error_colon(low) || has_request_error_phrase(low) ||
+        low.contains("context deadline exceeded") || low.contains("connection refused") {
         return "error"
     }
     if low.starts_with("warn:") || low.starts_with("warning:") {

@@ -82,6 +82,7 @@ priv struct StoryBeat {
     pub lead: ReceiptGroup,
     pub lead_ns: Option<i64>,
     pub related_ids: Vec<str>,
+    pub last_burst_template: str,
     pub max_score: f64,
     pub is_one_off_burst: bool,
 }
@@ -280,19 +281,20 @@ priv fn can_fold_into_beat(beat: StoryBeat, g: ReceiptGroup, g_ns: Option<i64>) 
         }
         return false
     }
+    if beat.is_one_off_burst {
+        if g.bucket == "new" && g.inc_count <= 2u64 && level_priority(g.level) <= 1u64 {
+            if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
+                return gt >= b0 && (gt - b0) <= 10_000_000_000i64
+            }
+        }
+        return false
+    }
     if beat.lead.inc_count > 1u64 && g.inc_count > 1u64 && counts_close(beat.lead.inc_count, g.inc_count) {
         if abs_diff_u64(beat.lead.event_line, g.event_line) <= 5u64 {
             if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
                 return abs_diff_i64(b0, gt) <= 5_000_000_000i64
             }
             return true
-        }
-    }
-    if beat.is_one_off_burst && g.bucket == "new" && g.inc_count <= 2u64 && level_priority(g.level) <= 1u64 {
-        if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
-            if gt >= b0 && (gt - b0) <= 10_000_000_000i64 {
-                return true
-            }
         }
     }
     false
@@ -436,6 +438,9 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                     beats[bi].lead_ns = g_ns
                 } else {
                     beats[bi].related_ids.push(g.id.clone())
+                    if beats[bi].is_one_off_burst {
+                        beats[bi].last_burst_template = g.template.clone()
+                    }
                 }
                 merged = true
                 break
@@ -447,6 +452,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                 lead: g.clone(),
                 lead_ns: g_ns,
                 related_ids: [],
+                last_burst_template: "",
                 max_score: g.score,
                 is_one_off_burst: one_off,
             })
@@ -462,7 +468,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         }
     }
 
-    let first_lead = beats[0u64].lead.clone()
+    let first_lead = chrono[0u64].clone()
     let first_label = if first_lead.bucket == "quiet" && first_lead.inc_count > 0u64 {
         "${first_lead.service} (last seen): ${trunc_smart(first_lead.template, 62u64)}"
     } else if first_lead.bucket == "quiet" {
@@ -498,8 +504,13 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     for b in beats {
         if level_priority(b.lead.level) >= 3u64 {
             if b.lead_ns is .Some(t) {
-                first_err_ns = .Some(t)
-                break
+                let earlier = match first_err_ns {
+                    .None => true
+                    .Some(cur) => t < cur
+                }
+                if earlier {
+                    first_err_ns = .Some(t)
+                }
             }
         }
     }
@@ -550,8 +561,8 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                 }
             }
         }
-        shown_beats.sort_by({ a, b => cmp_beats_by_time(a, b) })
     }
+    shown_beats.sort_by({ a, b => cmp_beats_by_time(a, b) })
 
     let win_start = parse_ts_str(rep.summary.incident_start_ts)
     for b in shown_beats {
@@ -573,7 +584,11 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         out.push_str("$off_s $svc_s $desc_s $cnt_s  $id_s $line_s\n")
         if !b.related_ids.is_empty() {
             let rel_joined = std.text.join(b.related_ids, ", ")
-            let rel_note = "+${b.related_ids.len()} related: $rel_joined"
+            let rel_note = if b.is_one_off_burst && !b.last_burst_template.is_empty() && b.last_burst_template != g.template {
+                "+${b.related_ids.len()} related: $rel_joined (last: ${trunc_smart(b.last_burst_template, 44u64)})"
+            } else {
+                "+${b.related_ids.len()} related: $rel_joined"
+            }
             out.push_str("                           ${paint(rel_note, "2", color)}\n")
         }
     }

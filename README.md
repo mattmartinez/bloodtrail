@@ -59,6 +59,10 @@ Print JSON receipts for a coding agent or script.
 
 Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitignore`](.gitignore) excludes both directories and all `*.ndjson`, `*.jsonl`, `receipts*.json`, and `claims*.json` files.
 
+### Agent skill
+
+Link [`skills/bloodtrail/SKILL.md`](skills/bloodtrail/SKILL.md) into your coding agent's global skills directory so it runs `bloodtrail`, checks raw lines, and places the verbatim `--format story` card above a short triage summary.
+
 ### Diff flags
 
 | Flag | Default | Description |
