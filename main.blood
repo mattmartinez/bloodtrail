@@ -1,0 +1,229 @@
+namespace bloodtrail
+
+// CLI entry point for bloodtrail (baseline-vs-incident log diff + structured citation checker).
+
+priv fn usage_text() -> str {
+    """
+    bloodtrail — offline baseline-vs-incident log diff & citation checker
+
+    Usage:
+      bloodtrail --baseline <FILE> [--baseline <FILE>...] --incident <FILE> [options]
+      bloodtrail check --receipts <FILE> --claims <FILE> [--compact]
+
+    Diff options:
+      --baseline, -b <FILE>      Baseline NDJSON/log file (repeatable for multi-baseline)
+      --incident, -i <FILE>      Incident NDJSON/log file
+      --top <N>                  Max receipt groups to emit (default: 40)
+      --min-new <N>              Min incident hits for 'new' bucket (default: 1)
+      --min-surge <N>            Min incident hits for 'surged' bucket (default: 3)
+      --surge-ratio <F>          Min incident/baseline rate ratio for 'surged' (default: 3.0)
+      --min-quiet <N>            Min baseline hits for 'quiet' bucket (default: 5)
+      --baseline-secs <F>        Override baseline window duration in seconds
+      --incident-secs <F>        Override incident window duration in seconds
+      --include-stable           Include stable (non-anomalous) groups in output
+      --compact                  Emit single-line JSON instead of pretty-printed JSON
+      -h, --help                 Show this help
+    """
+}
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodtrail: $msg")
+}
+
+priv fn encode_out<T: std.Json>(val: T, compact: bool) -> str {
+    if compact {
+        let s = std.json.encode(val)
+        s.push("\n")
+        return s
+    }
+    let s = std.json.encode_pretty(val)
+    s.push("\n")
+    s
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0u64] == "-h" || args[0u64] == "--help" {
+        let write_ok = try {
+            std.sys.Stdio.write_out(usage_text())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !write_ok { return 1u8 }
+        return if args.is_empty() { 2u8 } else { 0u8 }
+    }
+
+    if args[0u64] == "check" {
+        return run_check_cmd(args)
+    }
+    run_diff_cmd(args)
+}
+
+priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let receipts_path = ""
+    let claims_path = ""
+    let compact = false
+    let i: u64 = 1u64
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            let write_ok = try {
+                std.sys.Stdio.write_out(usage_text())?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if write_ok { 0u8 } else { 1u8 }
+        } else if a == "--receipts" || a == "-r" {
+            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
+            receipts_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--claims" || a == "-c" {
+            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
+            claims_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--compact" {
+            compact = true
+            i += 1u64
+        } else {
+            write_err("unknown flag '$a' for check")
+            return 2u8
+        }
+    }
+
+    if receipts_path.is_empty() || claims_path.is_empty() {
+        write_err("check requires --receipts <FILE> and --claims <FILE>")
+        return 2u8
+    }
+
+    let r_txt = try { std.sys.Fs.read_text(receipts_path)? } catch {
+        std.sys.IoError { .. } => { write_err("failed to read $receipts_path"); return 1u8 }
+        std.Malformed { .. } => { write_err("invalid UTF-8 in $receipts_path"); return 1u8 }
+    }
+    let c_txt = try { std.sys.Fs.read_text(claims_path)? } catch {
+        std.sys.IoError { .. } => { write_err("failed to read $claims_path"); return 1u64.to_u8() }
+        std.Malformed { .. } => { write_err("invalid UTF-8 in $claims_path"); return 1u8 }
+    }
+
+    let report: DiffReport = try { std.json.decode<DiffReport>(r_txt)? } catch {
+        std.json.Bad { .. } => { write_err("invalid receipts JSON in $receipts_path"); return 1u8 }
+    }
+    let claims: ClaimsInput = try { std.json.decode<ClaimsInput>(c_txt)? } catch {
+        std.json.Bad { .. } => { write_err("invalid claims JSON in $claims_path"); return 1u8 }
+    }
+
+    let res = check_claims(report, claims)
+    let ok = res.status == "citations_checked"
+    let out = encode_out(res, compact)
+    let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base_paths: Vec<str> = []
+    let inc_path = ""
+    let cfg = DiffConfig {}
+    let compact = false
+    let i: u64 = 0u64
+
+    while i < args.len() {
+        let a = args[i]
+        if a == "--baseline" || a == "-b" {
+            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
+            base_paths.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--incident" || a == "-i" {
+            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
+            inc_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--top" {
+            if i + 1u64 >= args.len() { write_err("missing value for --top"); return 2u8 }
+            cfg.top = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --top"); return 2u8 }
+                std.Overflow { .. } => { write_err("invalid --top"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--min-new" {
+            if i + 1u64 >= args.len() { write_err("missing value for --min-new"); return 2u8 }
+            cfg.min_new = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --min-new"); return 2u8 }
+                std.Overflow { .. } => { write_err("invalid --min-new"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--min-surge" {
+            if i + 1u64 >= args.len() { write_err("missing value for --min-surge"); return 2u8 }
+            cfg.min_surge = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --min-surge"); return 2u8 }
+                std.Overflow { .. } => { write_err("invalid --min-surge"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--surge-ratio" {
+            if i + 1u64 >= args.len() { write_err("missing value for --surge-ratio"); return 2u8 }
+            cfg.surge_ratio = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --surge-ratio"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--min-quiet" {
+            if i + 1u64 >= args.len() { write_err("missing value for --min-quiet"); return 2u8 }
+            cfg.min_quiet_base = try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --min-quiet"); return 2u8 }
+                std.Overflow { .. } => { write_err("invalid --min-quiet"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--baseline-secs" {
+            if i + 1u64 >= args.len() { write_err("missing value for --baseline-secs"); return 2u8 }
+            cfg.baseline_secs_override = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --baseline-secs"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--incident-secs" {
+            if i + 1u64 >= args.len() { write_err("missing value for --incident-secs"); return 2u8 }
+            cfg.incident_secs_override = try { std.num.parse_f64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => { write_err("invalid --incident-secs"); return 2u8 }
+            }
+            i += 2u64
+        } else if a == "--include-stable" {
+            cfg.include_stable = true
+            i += 1u64
+        } else if a == "--compact" {
+            compact = true
+            i += 1u64
+        } else {
+            write_err("unknown argument '$a'")
+            return 2u8
+        }
+    }
+
+    if base_paths.is_empty() || inc_path.is_empty() {
+        write_err("requires at least one --baseline <FILE> and one --incident <FILE>")
+        return 2u8
+    }
+
+    let baselines: Vec<ParsedLogFile> = []
+    for bp in base_paths {
+        let txt = try { std.sys.Fs.read_text(bp)? } catch {
+            std.sys.IoError { .. } => { write_err("failed to read baseline $bp"); return 1u8 }
+            std.Malformed { .. } => { write_err("invalid UTF-8 in baseline $bp"); return 1u8 }
+        }
+        baselines.push(parse_ndjson_content(bp, txt))
+    }
+
+    let inc_txt = try { std.sys.Fs.read_text(inc_path)? } catch {
+        std.sys.IoError { .. } => { write_err("failed to read incident $inc_path"); return 1u8 }
+        std.Malformed { .. } => { write_err("invalid UTF-8 in incident $inc_path"); return 1u8 }
+    }
+    let inc_parsed = parse_ndjson_content(inc_path, inc_txt)
+
+    let report = run_diff(baselines, inc_parsed, cfg)
+    let out = encode_out(report, compact)
+    let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

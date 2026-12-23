@@ -1,0 +1,582 @@
+namespace bloodtrail
+
+// Multi-baseline rate-normalized diff engine with silence-caveat checks and raw line receipts.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LineRef {
+    pub source: str,
+    pub line_no: u64,
+    pub ts: str,
+    pub pod: str,
+    pub trace_id: str,
+    pub excerpt: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServiceVolume {
+    pub service: str,
+    pub base_lines: u64,
+    pub inc_lines: u64,
+    pub base_rate_per_min: f64,
+    pub inc_rate_per_min: f64,
+    pub volume_ratio: f64,
+    pub pipeline_caveat: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FileStats {
+    pub role: str,
+    pub path: str,
+    pub total_lines: u64,
+    pub parsed_records: u64,
+    pub continuation_lines: u64,
+    pub fallback_lines: u64,
+    pub min_ts: str,
+    pub max_ts: str,
+    pub window_secs: f64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReceiptGroup {
+    pub id: str,
+    pub bucket: str,
+    pub score: f64,
+    pub service: str,
+    pub level: str,
+    pub event: str,
+    pub error_type: str,
+    pub status_code: str,
+    pub top_frame: str,
+    pub template: str,
+    pub base_count: u64,
+    pub inc_count: u64,
+    pub base_rate_per_min: f64,
+    pub inc_rate_per_min: f64,
+    pub rate_ratio: f64,
+    pub baseline_agreement: str,
+    pub first_seen_ts: str,
+    pub last_seen_ts: str,
+    pub first_seen_line: u64,
+    pub last_seen_line: u64,
+    pub affected_pods: Vec<str>,
+    pub sample_trace_ids: Vec<str>,
+    pub sample_lines: Vec<LineRef>,
+    pub silence_caveat: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiffSummary {
+    pub baseline_count: u64,
+    pub total_clusters: u64,
+    pub new_groups: u64,
+    pub surged_groups: u64,
+    pub quiet_groups: u64,
+    pub stable_groups: u64,
+    pub high_ranked_ids: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiffReport {
+    pub schema_version: str,
+    pub files: Vec<FileStats>,
+    pub summary: DiffSummary,
+    pub service_volumes: Vec<ServiceVolume>,
+    pub groups: Vec<ReceiptGroup>,
+}
+
+pub struct DiffConfig {
+    pub top: u64 = 40u64,
+    pub min_new: u64 = 1u64,
+    pub min_surge: u64 = 3u64,
+    pub surge_ratio: f64 = 3.0f64,
+    pub min_quiet_base: u64 = 5u64,
+    pub quiet_drop_ratio: f64 = 0.25f64,
+    pub baseline_secs_override: f64 = 0.0f64,
+    pub incident_secs_override: f64 = 0.0f64,
+    pub include_stable: bool = false,
+}
+
+priv struct GroupAccum {
+    pub base_counts: Vec<u64>,
+    pub inc_count: u64,
+    pub first_ts_ns: Option<i64>,
+    pub last_ts_ns: Option<i64>,
+    pub first_ts_str: str,
+    pub last_ts_str: str,
+    pub first_line: u64,
+    pub last_line: u64,
+    pub pods: Vec<str>,
+    pub traces: Vec<str>,
+    pub inc_samples: Vec<LineRef>,
+    pub base_samples: Vec<LineRef>,
+}
+
+// Pure-Blood natural log approximation for positive x (fast, deterministic, no FFI).
+pub fn approx_ln(x_in: f64) -> f64 {
+    if x_in <= 0.0f64 { return 0.0f64 }
+    let x = x_in
+    let k: i64 = 0i64
+    while x >= 2.0f64 {
+        x = x * 0.5f64
+        k += 1i64
+    }
+    while x < 0.5f64 {
+        x = x * 2.0f64
+        k -= 1i64
+    }
+    // ln(x) = 2 * (y + y^3/3 + y^5/5 + y^7/7) where y = (x-1)/(x+1)
+    let y = (x - 1.0f64) / (x + 1.0f64)
+    let y2 = y * y
+    let term = y
+    let sum = term
+    term = term * y2
+    sum = sum + term / 3.0f64
+    term = term * y2
+    sum = sum + term / 5.0f64
+    term = term * y2
+    sum = sum + term / 7.0f64
+    2.0f64 * sum + k.to_f64() * 0.6931471805599453f64
+}
+
+priv fn round2(v: f64) -> f64 {
+    let scaled = (v * 100.0f64 + 0.5f64).to_i64()
+    scaled.to_f64() / 100.0f64
+}
+
+priv fn severity_weight(level: str) -> f64 {
+    if level == "fatal" { return 3.0f64 }
+    if level == "error" { return 2.5f64 }
+    if level == "warn" { return 1.6f64 }
+    if level == "debug" { return 0.5f64 }
+    1.0f64
+}
+
+priv fn effective_window_secs(f: ParsedLogFile, override_secs: f64) -> f64 {
+    if override_secs > 0.0f64 {
+        return override_secs
+    }
+    if f.min_ts_ns is .Some(a) && f.max_ts_ns is .Some(b) {
+        if b > a {
+            let diff_ns = b - a
+            let secs = diff_ns.to_f64() / 1_000_000_000.0f64
+            if secs >= 1.0f64 {
+                return secs
+            }
+        }
+    }
+    60.0f64
+}
+
+priv fn push_unique_capped(mut v: Vec<str>, item: str, cap: u64) {
+    if item.is_empty() || v.len() >= cap {
+        return
+    }
+    if !v.contains(item) {
+        v.push(item.clone())
+    }
+}
+
+priv fn build_file_stats(role: str, f: ParsedLogFile, win_secs: f64) -> FileStats {
+    let min_s = match f.min_ts_ns {
+        .Some(ns) => std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+        .None => ""
+    }
+    let max_s = match f.max_ts_ns {
+        .Some(ns) => std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+        .None => ""
+    }
+    FileStats {
+        role: role.clone(),
+        path: f.path.clone(),
+        total_lines: f.total_lines,
+        parsed_records: f.records.len(),
+        continuation_lines: f.continuation_lines,
+        fallback_lines: f.fallback_lines,
+        min_ts: min_s,
+        max_ts: max_s,
+        window_secs: round2(win_secs),
+    }
+}
+
+priv fn bucket_rank(b: str) -> u64 {
+    if b == "new" { return 0u64 }
+    if b == "surged" { return 1u64 }
+    if b == "quiet" { return 2u64 }
+    3u64
+}
+
+priv fn cmp_receipts(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
+    // Primary: anomaly buckets before stable; within anomalies sort by score descending.
+    let ra = bucket_rank(a.bucket)
+    let rb = bucket_rank(b.bucket)
+    let a_stab = ra == 3u64
+    let b_stab = rb == 3u64
+    if a_stab != b_stab {
+        return if a_stab { Ordering.Greater } else { Ordering.Less }
+    }
+    if a.score > b.score { return Ordering.Less }
+    if a.score < b.score { return Ordering.Greater }
+    if a.inc_count > b.inc_count { return Ordering.Less }
+    if a.inc_count < b.inc_count { return Ordering.Greater }
+    if a.service < b.service { return Ordering.Less }
+    if a.service > b.service { return Ordering.Greater }
+    if a.template < b.template { return Ordering.Less }
+    if a.template > b.template { return Ordering.Greater }
+    Ordering.Equal
+}
+
+pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: DiffConfig) -> DiffReport {
+    let n_base = baselines.len()
+
+    // Window durations and file stats.
+    let base_secs: Vec<f64> = []
+    let files: Vec<FileStats> = []
+    for i in 0u64..n_base {
+        let ws = effective_window_secs(baselines[i], cfg.baseline_secs_override)
+        base_secs.push(ws)
+        files.push(build_file_stats("baseline", baselines[i], ws))
+    }
+    let inc_secs = effective_window_secs(incident, cfg.incident_secs_override)
+    files.push(build_file_stats("incident", incident, inc_secs))
+
+    // Pass 1: Observe all records across every baseline and incident jointly.
+    let miner = miner_new()
+    for i in 0u64..n_base {
+        for rec in baselines[i].records {
+            miner_observe(mut miner, rec)
+        }
+    }
+    for rec in incident.records {
+        miner_observe(mut miner, rec)
+    }
+    miner_finalize(mut miner)
+
+    let n_clusters = miner.clusters.len()
+    let accums: Vec<GroupAccum> = []
+    for _i in 0u64..n_clusters {
+        let bc: Vec<u64> = []
+        for _j in 0u64..n_base {
+            bc.push(0u64)
+        }
+        accums.push(GroupAccum {
+            base_counts: bc,
+            inc_count: 0u64,
+            first_ts_ns: .None,
+            last_ts_ns: .None,
+            first_ts_str: "",
+            last_ts_str: "",
+            first_line: 0u64,
+            last_line: 0u64,
+            pods: [],
+            traces: [],
+            inc_samples: [],
+            base_samples: [],
+        })
+    }
+
+    // Per-service total line counts to detect pipeline/collector silence.
+    let svc_base_total: Map<str, u64> = Map.new()
+    let svc_inc_total: Map<str, u64> = Map.new()
+    let all_services: Set<str> = Set.new()
+
+    // Pass 2: Assign baseline records.
+    for bi in 0u64..n_base {
+        let bpath = baselines[bi].path.clone()
+        for rec in baselines[bi].records {
+            all_services.insert(rec.service.clone())
+            let cur_s = svc_base_total.get_cloned(rec.service) ?? 0u64
+            svc_base_total.insert(rec.service.clone(), cur_s + 1u64)
+
+            let cid = miner_assign(miner, rec)
+            if cid < n_clusters {
+                accums[cid].base_counts[bi] = accums[cid].base_counts[bi] + 1u64
+                if accums[cid].base_samples.len() < 3u64 {
+                    accums[cid].base_samples.push(LineRef {
+                        source: bpath.clone(),
+                        line_no: rec.line_no,
+                        ts: rec.ts_str.clone(),
+                        pod: rec.pod.clone(),
+                        trace_id: rec.trace_id.clone(),
+                        excerpt: rec.raw_excerpt.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    // Pass 2: Assign incident records.
+    let ipath = incident.path.clone()
+    for rec in incident.records {
+        all_services.insert(rec.service.clone())
+        let cur_s = svc_inc_total.get_cloned(rec.service) ?? 0u64
+        svc_inc_total.insert(rec.service.clone(), cur_s + 1u64)
+
+        let cid = miner_assign(miner, rec)
+        if cid < n_clusters {
+            accums[cid].inc_count = accums[cid].inc_count + 1u64
+            if accums[cid].first_line == 0u64 || rec.line_no < accums[cid].first_line {
+                accums[cid].first_line = rec.line_no
+            }
+            if rec.line_no > accums[cid].last_line {
+                accums[cid].last_line = rec.line_no
+            }
+            if rec.ts_ns is .Some(ns) {
+                let upd_first = match accums[cid].first_ts_ns {
+                    .None => true
+                    .Some(cur) => ns < cur
+                }
+                if upd_first {
+                    accums[cid].first_ts_ns = .Some(ns)
+                    accums[cid].first_ts_str = rec.ts_str.clone()
+                }
+                let upd_last = match accums[cid].last_ts_ns {
+                    .None => true
+                    .Some(cur) => ns > cur
+                }
+                if upd_last {
+                    accums[cid].last_ts_ns = .Some(ns)
+                    accums[cid].last_ts_str = rec.ts_str.clone()
+                }
+            } else if accums[cid].first_ts_str.is_empty() && !rec.ts_str.is_empty() {
+                accums[cid].first_ts_str = rec.ts_str.clone()
+                accums[cid].last_ts_str = rec.ts_str.clone()
+            }
+
+            push_unique_capped(mut accums[cid].pods, rec.pod.clone(), 6u64)
+            push_unique_capped(mut accums[cid].traces, rec.trace_id.clone(), 5u64)
+            if accums[cid].inc_samples.len() < 3u64 {
+                accums[cid].inc_samples.push(LineRef {
+                    source: ipath.clone(),
+                    line_no: rec.line_no,
+                    ts: rec.ts_str.clone(),
+                    pod: rec.pod.clone(),
+                    trace_id: rec.trace_id.clone(),
+                    excerpt: rec.raw_excerpt.clone(),
+                })
+            }
+        }
+    }
+
+    // Build per-service volume summary.
+    let total_base_secs: f64 = 0.0f64
+    for s in base_secs { total_base_secs = total_base_secs + s }
+    if total_base_secs <= 0.0f64 { total_base_secs = 60.0f64 }
+
+    let svc_names: Vec<str> = []
+    for s in all_services.items_view() {
+        svc_names.push(s.clone())
+    }
+    svc_names.sort()
+
+    let service_volumes: Vec<ServiceVolume> = []
+    for s in svc_names {
+        let bl = svc_base_total.get_cloned(s) ?? 0u64
+        let il = svc_inc_total.get_cloned(s) ?? 0u64
+        let br = bl.to_f64() / (total_base_secs / 60.0f64)
+        let ir = il.to_f64() / (inc_secs / 60.0f64)
+        let vr = if br > 0.0f64 { ir / br } else if ir > 0.0f64 { 999.0f64 } else { 1.0f64 }
+        let cav = if bl >= 5u64 && il == 0u64 {
+            "service_zero_logs_check_collector_or_replicas"
+        } else if bl == 0u64 && il > 0u64 {
+            "new_service_in_incident"
+        } else {
+            ""
+        }
+        service_volumes.push(ServiceVolume {
+            service: s.clone(),
+            base_lines: bl,
+            inc_lines: il,
+            base_rate_per_min: round2(br),
+            inc_rate_per_min: round2(ir),
+            volume_ratio: round2(vr),
+            pipeline_caveat: cav,
+        })
+    }
+
+    // Classify and score every cluster.
+    let raw_groups: Vec<ReceiptGroup> = []
+    let new_cnt: u64 = 0u64
+    let surge_cnt: u64 = 0u64
+    let quiet_cnt: u64 = 0u64
+    let stable_cnt: u64 = 0u64
+
+    for cid in 0u64..n_clusters {
+        let c = miner.clusters[cid]
+        let a = accums[cid]
+
+        let sum_base: u64 = 0u64
+        for bc in a.base_counts { sum_base += bc }
+        let base_rate = sum_base.to_f64() / (total_base_secs / 60.0f64)
+        let inc_rate = a.inc_count.to_f64() / (inc_secs / 60.0f64)
+        let rate_ratio = if base_rate > 0.0f64 {
+            inc_rate / base_rate
+        } else if inc_rate > 0.0f64 {
+            999.0f64
+        } else {
+            1.0f64
+        }
+
+        // Count how many individual baselines agree with each classification.
+        let agree_new: u64 = 0u64
+        let agree_surge: u64 = 0u64
+        let agree_quiet: u64 = 0u64
+        for bi in 0u64..n_base {
+            let bc = a.base_counts[bi]
+            let br_i = bc.to_f64() / (base_secs[bi] / 60.0f64)
+            if bc == 0u64 && a.inc_count >= cfg.min_new {
+                agree_new += 1u64
+            }
+            if bc > 0u64 && a.inc_count >= cfg.min_surge && br_i > 0.0f64 && (inc_rate / br_i) >= cfg.surge_ratio {
+                agree_surge += 1u64
+            }
+            if bc >= cfg.min_quiet_base && br_i > 0.0f64 && inc_rate <= br_i * cfg.quiet_drop_ratio {
+                agree_quiet += 1u64
+            }
+        }
+
+        let sev = severity_weight(c.level)
+        let svc_inc = svc_inc_total.get_cloned(c.service) ?? 0u64
+        let svc_base = svc_base_total.get_cloned(c.service) ?? 0u64
+
+        let bucket = "stable"
+        let score: f64 = 0.0f64
+        let agreement = "0/$n_base"
+        let silence_caveat = ""
+
+        if sum_base == 0u64 && a.inc_count >= cfg.min_new {
+            bucket = "new"
+            new_cnt += 1u64
+            agreement = "$agree_new/$n_base"
+            let ag_mult = 0.7f64 + 0.3f64 * (agree_new.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
+            score = sev * (2.5f64 + approx_ln(1.0f64 + a.inc_count.to_f64())) * ag_mult
+        } else if sum_base > 0u64 && a.inc_count >= cfg.min_surge && rate_ratio >= cfg.surge_ratio {
+            bucket = "surged"
+            surge_cnt += 1u64
+            agreement = "$agree_surge/$n_base"
+            let ag_mult = 0.7f64 + 0.3f64 * (agree_surge.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
+            score = sev * approx_ln(1.0f64 + rate_ratio) * approx_ln(1.0f64 + a.inc_count.to_f64()) * ag_mult
+        } else if sum_base >= cfg.min_quiet_base && base_rate > 0.0f64 && inc_rate <= base_rate * cfg.quiet_drop_ratio {
+            bucket = "quiet"
+            quiet_cnt += 1u64
+            agreement = "$agree_quiet/$n_base"
+            if svc_base >= 5u64 && svc_inc == 0u64 {
+                silence_caveat = "service_zero_logs_check_collector_or_replicas"
+            }
+            let drop_frac = 1.0f64 - (inc_rate / base_rate)
+            let cav_mult = if silence_caveat.is_empty() { 1.8f64 } else { 0.9f64 }
+            let ag_mult = 0.7f64 + 0.3f64 * (agree_quiet.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
+            score = cav_mult * sev * approx_ln(1.0f64 + sum_base.to_f64()) * drop_frac * ag_mult
+        } else {
+            stable_cnt += 1u64
+            if !cfg.include_stable {
+                continue
+            }
+            score = 0.0f64
+        }
+
+        let samples: Vec<LineRef> = if bucket == "quiet" && a.inc_samples.is_empty() {
+            a.base_samples.clone()
+        } else {
+            a.inc_samples.clone()
+        }
+
+        let first_ts = if !a.first_ts_str.is_empty() {
+            a.first_ts_str.clone()
+        } else if !samples.is_empty() {
+            samples[0u64].ts.clone()
+        } else {
+            ""
+        }
+        let last_ts = if !a.last_ts_str.is_empty() {
+            a.last_ts_str.clone()
+        } else {
+            first_ts.clone()
+        }
+        let first_ln = if a.first_line > 0u64 {
+            a.first_line
+        } else if !samples.is_empty() {
+            samples[0u64].line_no
+        } else {
+            0u64
+        }
+        let last_ln = if a.last_line > 0u64 { a.last_line } else { first_ln }
+
+        raw_groups.push(ReceiptGroup {
+            id: "",
+            bucket: bucket,
+            score: round2(score),
+            service: c.service.clone(),
+            level: c.level.clone(),
+            event: c.event.clone(),
+            error_type: c.error_type.clone(),
+            status_code: c.status_code.clone(),
+            top_frame: c.top_frame.clone(),
+            template: c.template.clone(),
+            base_count: sum_base,
+            inc_count: a.inc_count,
+            base_rate_per_min: round2(base_rate),
+            inc_rate_per_min: round2(inc_rate),
+            rate_ratio: round2(rate_ratio),
+            baseline_agreement: agreement,
+            first_seen_ts: first_ts,
+            last_seen_ts: last_ts,
+            first_seen_line: first_ln,
+            last_seen_line: last_ln,
+            affected_pods: a.pods.clone(),
+            sample_trace_ids: a.traces.clone(),
+            sample_lines: samples,
+            silence_caveat: silence_caveat,
+        })
+    }
+
+    raw_groups.sort_by({ a, b => cmp_receipts(a, b) })
+
+    // Truncate to cfg.top and assign stable per-bucket receipt IDs (N1.., S1.., Q1.., B1..).
+    let out_groups: Vec<ReceiptGroup> = []
+    let n_idx: u64 = 0u64
+    let s_idx: u64 = 0u64
+    let q_idx: u64 = 0u64
+    let b_idx: u64 = 0u64
+    let high_ids: Vec<str> = []
+
+    for g in raw_groups {
+        if out_groups.len() >= cfg.top {
+            break
+        }
+        let rid = if g.bucket == "new" {
+            n_idx += 1u64
+            "N$n_idx"
+        } else if g.bucket == "surged" {
+            s_idx += 1u64
+            "S$s_idx"
+        } else if g.bucket == "quiet" {
+            q_idx += 1u64
+            "Q$q_idx"
+        } else {
+            b_idx += 1u64
+            "B$b_idx"
+        }
+        if g.bucket != "stable" && high_ids.len() < 8u64 && g.score >= 3.0f64 {
+            high_ids.push(rid.clone())
+        }
+        let item = g.clone()
+        item.id = rid
+        out_groups.push(move item)
+    }
+
+    DiffReport {
+        schema_version: "bloodtrail/v0.1",
+        files: files,
+        summary: DiffSummary {
+            baseline_count: n_base,
+            total_clusters: n_clusters,
+            new_groups: new_cnt,
+            surged_groups: surge_cnt,
+            quiet_groups: quiet_cnt,
+            stable_groups: stable_cnt,
+            high_ranked_ids: high_ids,
+        },
+        service_volumes: service_volumes,
+        groups: out_groups,
+    }
+}

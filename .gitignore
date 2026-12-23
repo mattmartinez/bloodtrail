@@ -1,0 +1,7 @@
+.blood/
+/bloodtrail
+bench/corpus/
+bench/results/
+__pycache__/
+*.pyc
+.venv/

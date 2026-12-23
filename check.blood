@@ -1,0 +1,229 @@
+namespace bloodtrail
+
+// Structured JSON claim and omission checker ("citations_checked", never "verified").
+// Verifies cited receipt IDs, checks exact numeric/service/timestamp claims against receipts,
+// renders exact timeline rows directly from receipts, and lists unmentioned high-ranked anomalies.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClaimedMetric {
+    pub id: str,
+    pub field: str,
+    pub value: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HypothesisClaim {
+    pub summary: str,
+    pub confidence: str,
+    pub cited_ids: Vec<str>,
+    pub claimed_metrics: Vec<ClaimedMetric>,
+    pub evidence_against: Vec<str>,
+    pub disconfirming_check: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClaimsInput {
+    pub hypotheses: Vec<HypothesisClaim>,
+    pub explained_omissions: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OmittedAnomaly {
+    pub id: str,
+    pub bucket: str,
+    pub score: f64,
+    pub service: str,
+    pub level: str,
+    pub template: str,
+    pub base_count: u64,
+    pub inc_count: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TimelineEntry {
+    pub id: str,
+    pub ts: str,
+    pub bucket: str,
+    pub service: str,
+    pub level: str,
+    pub base_count: u64,
+    pub inc_count: u64,
+    pub rate_ratio: f64,
+    pub first_line: u64,
+    pub template: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CheckResult {
+    pub status: str,
+    pub errors: Vec<str>,
+    pub warnings: Vec<str>,
+    pub unmentioned_high_anomalies: Vec<OmittedAnomaly>,
+    pub rendered_timeline: Vec<TimelineEntry>,
+}
+
+priv fn check_metric_match(g: ReceiptGroup, cm: ClaimedMetric) -> Option<str> {
+    let f = cm.field
+    if f == "inc_count" {
+        let want = "${g.inc_count}"
+        if cm.value != want {
+            return .Some("${cm.id}.inc_count claimed '${cm.value}', receipt has '$want'")
+        }
+        return .None
+    }
+    if f == "base_count" {
+        let want = "${g.base_count}"
+        if cm.value != want {
+            return .Some("${cm.id}.base_count claimed '${cm.value}', receipt has '$want'")
+        }
+        return .None
+    }
+    if f == "service" {
+        if cm.value != g.service {
+            return .Some("${cm.id}.service claimed '${cm.value}', receipt has '${g.service}'")
+        }
+        return .None
+    }
+    if f == "level" {
+        if cm.value != g.level {
+            return .Some("${cm.id}.level claimed '${cm.value}', receipt has '${g.level}'")
+        }
+        return .None
+    }
+    if f == "bucket" {
+        if cm.value != g.bucket {
+            return .Some("${cm.id}.bucket claimed '${cm.value}', receipt has '${g.bucket}'")
+        }
+        return .None
+    }
+    if f == "first_seen_ts" {
+        if cm.value != g.first_seen_ts {
+            return .Some("${cm.id}.first_seen_ts claimed '${cm.value}', receipt has '${g.first_seen_ts}'")
+        }
+        return .None
+    }
+    if f == "last_seen_ts" {
+        if cm.value != g.last_seen_ts {
+            return .Some("${cm.id}.last_seen_ts claimed '${cm.value}', receipt has '${g.last_seen_ts}'")
+        }
+        return .None
+    }
+    .Some("${cm.id}: unsupported claimed_metrics field '${cm.field}'")
+}
+
+priv fn cmp_timeline(a: TimelineEntry, b: TimelineEntry) -> Ordering {
+    if a.ts < b.ts { return Ordering.Less }
+    if a.ts > b.ts { return Ordering.Greater }
+    if a.first_line < b.first_line { return Ordering.Less }
+    if a.first_line > b.first_line { return Ordering.Greater }
+    if a.id < b.id { return Ordering.Less }
+    if a.id > b.id { return Ordering.Greater }
+    Ordering.Equal
+}
+
+pub fn check_claims(report: DiffReport, claims: ClaimsInput) -> CheckResult {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0u64..report.groups.len() {
+        by_id.insert(report.groups[i].id.clone(), i)
+    }
+
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    let cited_set: Set<str> = Set.new()
+    let omitted_explained: Set<str> = Set.new()
+
+    if claims.hypotheses.is_empty() {
+        errors.push("claims.hypotheses is empty")
+    }
+
+    for h_idx in 0u64..claims.hypotheses.len() {
+        let h = claims.hypotheses[h_idx]
+        if h.cited_ids.is_empty() {
+            errors.push("hypothesis[$h_idx] cites no receipt IDs")
+        }
+        if h.disconfirming_check.trim().is_empty() {
+            warnings.push("hypothesis[$h_idx] omits disconfirming_check")
+        }
+        for cid in h.cited_ids {
+            if !by_id.contains(cid) {
+                errors.push("hypothesis[$h_idx] cites unknown receipt ID '$cid'")
+            } else {
+                cited_set.insert(cid.clone())
+                if by_id.get_cloned(cid) is .Some(gi) {
+                    let g = report.groups[gi]
+                    if !g.silence_caveat.is_empty() {
+                        warnings.push("cited '$cid' has silence_caveat: ${g.silence_caveat}")
+                    }
+                }
+            }
+        }
+        for cm in h.claimed_metrics {
+            match by_id.get_cloned(cm.id) {
+                .None => errors.push("hypothesis[$h_idx] claimed_metrics references unknown receipt ID '${cm.id}'")
+                .Some(gi) => {
+                    if check_metric_match(report.groups[gi], cm) is .Some(err) {
+                        errors.push("hypothesis[$h_idx]: $err")
+                    }
+                }
+            }
+        }
+    }
+
+    for oid in claims.explained_omissions {
+        if !by_id.contains(oid) {
+            errors.push("explained_omissions references unknown receipt ID '$oid'")
+        } else {
+            omitted_explained.insert(oid.clone())
+        }
+    }
+
+    // Surface every high-ranked anomaly that the story neither cited nor explicitly omitted.
+    let unmentioned: Vec<OmittedAnomaly> = []
+    for hid in report.summary.high_ranked_ids {
+        if !cited_set.contains(hid) && !omitted_explained.contains(hid) {
+            if by_id.get_cloned(hid) is .Some(gi) {
+                let g = report.groups[gi]
+                unmentioned.push(OmittedAnomaly {
+                    id: g.id.clone(),
+                    bucket: g.bucket.clone(),
+                    score: g.score,
+                    service: g.service.clone(),
+                    level: g.level.clone(),
+                    template: g.template.clone(),
+                    base_count: g.base_count,
+                    inc_count: g.inc_count,
+                })
+            }
+        }
+    }
+
+    // Render exact chronological timeline directly from cited receipts.
+    let timeline: Vec<TimelineEntry> = []
+    for cid in cited_set.items_view() {
+        if by_id.get_cloned(cid) is .Some(gi) {
+            let g = report.groups[gi]
+            timeline.push(TimelineEntry {
+                id: g.id.clone(),
+                ts: g.first_seen_ts.clone(),
+                bucket: g.bucket.clone(),
+                service: g.service.clone(),
+                level: g.level.clone(),
+                base_count: g.base_count,
+                inc_count: g.inc_count,
+                rate_ratio: g.rate_ratio,
+                first_line: g.first_seen_line,
+                template: g.template.clone(),
+            })
+        }
+    }
+    timeline.sort_by({ a, b => cmp_timeline(a, b) })
+
+    let status = if errors.is_empty() { "citations_checked" } else { "citations_failed" }
+    CheckResult {
+        status: status,
+        errors: errors,
+        warnings: warnings,
+        unmentioned_high_anomalies: unmentioned,
+        rendered_timeline: timeline,
+    }
+}

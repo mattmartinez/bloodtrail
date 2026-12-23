@@ -1,0 +1,466 @@
+namespace bloodtrail
+
+// Log record parsing for Loki JSONL, OTel/structured JSONL, journald JSON,
+// and plain-text fallback, with multi-line stack-trace joining.
+
+pub struct LogRecord {
+    pub line_no: u64,
+    pub ts_ns: Option<i64>,
+    pub ts_str: str,
+    pub service: str,
+    pub level: str,
+    pub event: str,
+    pub error_type: str,
+    pub status_code: str,
+    pub pod: str,
+    pub trace_id: str,
+    pub top_frame: str,
+    pub message: str,
+    pub raw_excerpt: str,
+    pub is_fallback: bool,
+}
+
+pub struct ParsedLogFile {
+    pub path: str,
+    pub records: Vec<LogRecord>,
+    pub total_lines: u64,
+    pub blank_lines: u64,
+    pub continuation_lines: u64,
+    pub fallback_lines: u64,
+    pub min_ts_ns: Option<i64>,
+    pub max_ts_ns: Option<i64>,
+}
+
+priv fn truncate_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = s[0..cut].clone()
+    out.push("...")
+    out
+}
+
+pub fn normalize_level(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "" { return "info" }
+    if low == "fatal" || low == "crit" || low == "critical" || low == "panic" || low == "emerg" || low == "alert" || low == "0" || low == "1" || low == "2" {
+        return "fatal"
+    }
+    if low == "err" || low == "error" || low == "severe" || low == "3" {
+        return "error"
+    }
+    if low == "warn" || low == "warning" || low == "4" {
+        return "warn"
+    }
+    if low == "info" || low == "notice" || low == "5" || low == "6" {
+        return "info"
+    }
+    if low == "debug" || low == "trace" || low == "7" {
+        return "debug"
+    }
+    low
+}
+
+pub fn parse_ts_str(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    // Try RFC3339 first (e.g. 2026-12-23T14:02:41.123Z)
+    let rfc: Option<i64> = try {
+        let t = std.time.parse_rfc3339(s)?
+        .Some(t.ns)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if rfc is .Some(_) {
+        return rfc
+    }
+    // Try integer epoch: sec (~1e9), ms (~1e12), us (~1e15, journald), ns (~1e18, Loki)
+    let num_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if num_opt is .Some(n) {
+        if n > 100_000_000_000_000_000i64 {
+            return .Some(n)
+        }
+        if n > 100_000_000_000_000i64 {
+            return .Some(n * 1_000i64)
+        }
+        if n > 100_000_000_000i64 {
+            return .Some(n * 1_000_000i64)
+        }
+        if n > 1_000_000_000i64 {
+            return .Some(n * 1_000_000_000i64)
+        }
+    }
+    .None
+}
+
+pub fn format_ts_opt(ts_ns: Option<i64>, fallback: str) -> str {
+    if ts_ns is .Some(ns) {
+        return std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+    }
+    fallback.clone()
+}
+
+priv fn cursor_to_string(c: std.json.Cursor) -> Option<str> {
+    try {
+        match c.kind()? {
+            std.json.Kind.Str => .Some(c.as_str()?)
+            std.json.Kind.Number => {
+                let raw = c.raw()?
+                try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+            }
+            std.json.Kind.Bool => .Some(if c.as_bool()? { "true" } else { "false" })
+            std.json.Kind.Null => .None
+            std.json.Kind.Array => .None
+            std.json.Kind.Object => .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn first_field_str(obj: std.json.Cursor, keys: [str]) -> str {
+    for k in keys {
+        let got: Option<std.json.Cursor> = try {
+            obj.get_field(k)?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if got is .Some(c) {
+            if cursor_to_string(c) is .Some(raw_v) {
+                let v = raw_v.trim()
+                if !v.is_empty() {
+                    return v
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn opt_obj_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<std.json.Cursor> = try {
+        obj.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if got is .Some(c) {
+        let is_obj = try {
+            c.kind()? == std.json.Kind.Object
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_obj {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn first_from_two(primary: std.json.Cursor, sub: Option<std.json.Cursor>, keys: [str]) -> str {
+    let a = first_field_str(primary, keys)
+    if !a.is_empty() { return a }
+    if sub is .Some(s) {
+        return first_field_str(s, keys)
+    }
+    ""
+}
+
+priv fn is_runtime_frame(line: str) -> bool {
+    let l = std.text.ascii_lower_str(line)
+    l.contains("runtime.") || l.contains("java.lang.") || l.contains("java.util.") ||
+        l.contains("node:internal") || l.contains("site-packages") || l.contains("usr/lib/python")
+}
+
+pub fn extract_top_frame(text: str) -> str {
+    let lines = text.lines()
+    let fallback = ""
+    for raw in lines {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let looks_like_frame = t.starts_with("at ") || t.starts_with("File \"") ||
+            t.contains(".go:") || t.contains(".rs:") || t.contains(".py:") ||
+            t.contains(".ts:") || t.contains(".js:") || t.contains(".java:") ||
+            t.contains(".blood:")
+        if looks_like_frame {
+            let clean = truncate_str(t, 80u64)
+            if fallback.is_empty() {
+                fallback = clean.clone()
+            }
+            if !is_runtime_frame(t) {
+                return clean
+            }
+        }
+    }
+    fallback
+}
+
+priv fn is_continuation_line(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let first = raw.byte(0u64)
+    if first == 9u8 || first == 32u8 {
+        let t = raw.trim()
+        if t.starts_with("at ") || t.starts_with("File ") || t.starts_with("...") ||
+            t.starts_with("goroutine ") || t.contains(".go:") || t.contains(".py:") ||
+            t.contains(".java:") || t.contains(".ts:") || t.contains(".js:") {
+            return true
+        }
+    }
+    let t = raw.trim()
+    t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):")
+}
+
+priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let is_obj = try {
+        c.kind()? == std.json.Kind.Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !is_obj {
+        return .None
+    }
+
+    let labels = opt_obj_field(c, "labels")
+    let attrs = opt_obj_field(c, "attributes")
+    let resource = opt_obj_field(c, "resource")
+    let sub: Option<std.json.Cursor> = if labels is .Some(_) {
+        labels
+    } else if attrs is .Some(_) {
+        attrs
+    } else {
+        resource
+    }
+
+    let ts_raw = first_from_two(c, sub, ["ts", "timestamp", "time", "@timestamp", "timeUnixNano", "__REALTIME_TIMESTAMP"])
+    let ts_ns = parse_ts_str(ts_raw)
+    let ts_str = format_ts_opt(ts_ns, ts_raw)
+
+    let service = first_from_two(c, sub, ["service", "service_name", "service.name", "app", "container", "_SYSTEMD_UNIT", "component", "job"])
+    if service.is_empty() {
+        if resource is .Some(r) {
+            service = first_field_str(r, ["service.name", "service", "app"])
+        }
+    }
+    if service.is_empty() {
+        service = "unknown"
+    }
+
+    let level_raw = first_from_two(c, sub, ["level", "severity", "severityText", "lvl", "PRIORITY"])
+    let level = normalize_level(level_raw)
+
+    let event = first_from_two(c, sub, ["event", "reason", "logger", "op", "operation", "route", "path"])
+    let error_type = first_from_two(c, sub, ["error_type", "exception", "exception.type", "err_code", "code"])
+    let status_code = first_from_two(c, sub, ["status_code", "status", "http.status_code", "http_status"])
+    let pod = first_from_two(c, sub, ["pod", "k8s.pod.name", "host", "hostname", "_HOSTNAME", "instance"])
+    let trace_id = first_from_two(c, sub, ["trace_id", "traceId", "traceID", "request_id", "req_id"])
+    let stack = first_from_two(c, sub, ["stack", "stacktrace", "stack_trace", "exception.stacktrace"])
+    let msg = first_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "error", "err"])
+
+    // If Loki wrapped an inner JSON object inside "line", unwrap helpful fields cleanly.
+    if msg.starts_with("{") {
+        let inner_bytes = std.bytes.of_str(msg)
+        let inner = std.json.Cursor.new(inner_bytes.view_of())
+        let inner_obj = try {
+            inner.kind()? == std.json.Kind.Object
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if inner_obj {
+            let imsg = first_field_str(inner, ["msg", "message", "error", "err", "body"])
+            if !imsg.is_empty() { msg = imsg }
+            if level_raw.is_empty() {
+                let ilvl = first_field_str(inner, ["level", "severity", "lvl"])
+                if !ilvl.is_empty() { level = normalize_level(ilvl) }
+            }
+            if event.is_empty() {
+                event = first_field_str(inner, ["event", "reason", "logger", "op", "route"])
+            }
+            if error_type.is_empty() {
+                error_type = first_field_str(inner, ["error_type", "exception", "err_code", "code"])
+            }
+            if status_code.is_empty() {
+                status_code = first_field_str(inner, ["status_code", "status", "http_status"])
+            }
+            if trace_id.is_empty() {
+                trace_id = first_field_str(inner, ["trace_id", "traceId", "request_id"])
+            }
+            if stack.is_empty() {
+                stack = first_field_str(inner, ["stack", "stacktrace", "stack_trace"])
+            }
+            if ts_ns is .None {
+                let its = first_field_str(inner, ["ts", "timestamp", "time"])
+                ts_ns = parse_ts_str(its)
+                ts_str = format_ts_opt(ts_ns, its)
+            }
+        }
+    }
+
+    let top_frame = if !stack.is_empty() {
+        extract_top_frame(stack)
+    } else if msg.contains("\n") {
+        extract_top_frame(msg)
+    } else {
+        ""
+    }
+
+    // Keep first line of multiline message for template mining; stack frame is already captured.
+    let first_msg = match msg.find("\n") catch { std.NotFound { .. } => msg.len() } {
+        pos if pos < msg.len() => msg[0..pos].clone()
+        _ => msg
+    }
+
+    .Some(LogRecord {
+        line_no: line_no,
+        ts_ns: ts_ns,
+        ts_str: ts_str,
+        service: service,
+        level: level,
+        event: event,
+        error_type: error_type,
+        status_code: status_code,
+        pod: pod,
+        trace_id: trace_id,
+        top_frame: top_frame,
+        message: first_msg.trim(),
+        raw_excerpt: truncate_str(trimmed, 240u64),
+        is_fallback: false,
+    })
+}
+
+priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
+    let trimmed = line.trim()
+    let parts = trimmed.split(" ")
+    let ts_ns: Option<i64> = .None
+    let ts_str = ""
+    let service = "unknown"
+    let level = "info"
+    let start_idx: u64 = 0u64
+
+    if parts.len() > 0u64 {
+        let p0 = parts[0u64]
+        let parsed = parse_ts_str(p0)
+        if parsed is .Some(ns) {
+            ts_ns = .Some(ns)
+            ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+            start_idx = 1u64
+        }
+    }
+
+    // Detect level/service tokens at start of plain text line (e.g. "2026-... ERROR payments: ...")
+    let idx = start_idx
+    let level_seen = false
+    while idx < parts.len() && idx < start_idx + 3u64 {
+        let tok = parts[idx]
+        let low = std.text.ascii_lower_str(tok)
+        if !level_seen && (low == "error" || low == "err" || low == "warn" || low == "warning" || low == "info" || low == "debug" || low == "fatal" || low == "panic") {
+            level = normalize_level(tok)
+            level_seen = true
+            idx += 1u64
+            continue
+        }
+        if service == "unknown" && tok.ends_with(":") && tok.len() > 1u64 {
+            let cut = tok.len() - 1u64
+            service = tok[0..cut].clone()
+            idx += 1u64
+            break
+        }
+        break
+    }
+
+    let msg_parts: Vec<str> = []
+    let i = idx
+    while i < parts.len() {
+        msg_parts.push(parts[i].clone())
+        i += 1u64
+    }
+    let msg = if msg_parts.is_empty() { trimmed.clone() } else { std.text.join(msg_parts, " ") }
+
+    LogRecord {
+        line_no: line_no,
+        ts_ns: ts_ns,
+        ts_str: ts_str,
+        service: service,
+        level: level,
+        event: "",
+        error_type: "",
+        status_code: "",
+        pod: "",
+        trace_id: "",
+        top_frame: extract_top_frame(trimmed),
+        message: msg,
+        raw_excerpt: truncate_str(trimmed, 240u64),
+        is_fallback: true,
+    }
+}
+
+pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
+    let records: Vec<LogRecord> = []
+    let total_lines: u64 = 0u64
+    let blank_lines: u64 = 0u64
+    let continuation_lines: u64 = 0u64
+    let fallback_lines: u64 = 0u64
+    let min_ts: Option<i64> = .None
+    let max_ts: Option<i64> = .None
+
+    let lines = content.lines()
+    for raw in lines {
+        total_lines += 1u64
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            blank_lines += 1u64
+            continue
+        }
+        // Attach plain-text stack trace continuation lines to previous record.
+        if !trimmed.starts_with("{") && !records.is_empty() && is_continuation_line(raw) {
+            continuation_lines += 1u64
+            let last_idx = records.len() - 1u64
+            let frame = extract_top_frame(trimmed)
+            if records[last_idx].top_frame.is_empty() && !frame.is_empty() {
+                records[last_idx].top_frame = frame
+            }
+            continue
+        }
+
+        let rec = match parse_json_line(raw, total_lines) {
+            .Some(r) => r
+            .None => {
+                fallback_lines += 1u64
+                parse_plain_line(raw, total_lines)
+            }
+        }
+
+        if rec.ts_ns is .Some(ns) {
+            min_ts = match min_ts {
+                .None => .Some(ns)
+                .Some(cur) => .Some(if ns < cur { ns } else { cur })
+            }
+            max_ts = match max_ts {
+                .None => .Some(ns)
+                .Some(cur) => .Some(if ns > cur { ns } else { cur })
+            }
+        }
+        records.push(move rec)
+    }
+
+    ParsedLogFile {
+        path: path.clone(),
+        records: records,
+        total_lines: total_lines,
+        blank_lines: blank_lines,
+        continuation_lines: continuation_lines,
+        fallback_lines: fallback_lines,
+        min_ts_ns: min_ts,
+        max_ts_ns: max_ts,
+    }
+}

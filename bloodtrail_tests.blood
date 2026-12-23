@@ -1,0 +1,239 @@
+namespace bloodtrail
+
+// Unit tests, MemFs CLI tests, and std.Tape property tests for bloodtrail.
+
+test "parses loki, otel, journald, plain text, and multiline stacks" {
+    let sample = """
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"payments","level":"error","pod":"payments-7f9b8c9d4-xk2lp"},"line":"{\\"msg\\":\\"conn timeout after 500ms\\",\\"trace_id\\":\\"t1\\",\\"error_type\\":\\"PoolExhausted\\"}"}
+{"timestamp":"2026-12-23T14:00:02Z","service":"api","level":"WARN","event":"upstream_retry","msg":"retry 2 to 10.0.10.42:8080 took 120ms","trace_id":"t1"}
+{"__REALTIME_TIMESTAMP":"1798034403000000","_SYSTEMD_UNIT":"k3s.service","PRIORITY":"3","MESSAGE":"node disk pressure on 10.0.20.28"}
+2026-12-23T14:00:04Z ERROR worker: panic nil pointer dereference
+    at worker.Process(/app/worker.go:88)
+    at runtime.goexit(/usr/lib/go/runtime.go:10)
+"""
+    let parsed = parse_ndjson_content("test.ndjson", sample)
+    assert parsed.records.len() == 4u64
+    assert parsed.continuation_lines == 2u64
+    assert parsed.fallback_lines == 1u64
+
+    assert parsed.records[0u64].service == "payments"
+    assert parsed.records[0u64].level == "error"
+    assert parsed.records[0u64].error_type == "PoolExhausted"
+    assert parsed.records[0u64].trace_id == "t1"
+
+    assert parsed.records[1u64].service == "api"
+    assert parsed.records[1u64].level == "warn"
+    assert parsed.records[1u64].event == "upstream_retry"
+
+    assert parsed.records[2u64].service == "k3s.service"
+    assert parsed.records[2u64].level == "error"
+
+    assert parsed.records[3u64].service == "worker"
+    assert parsed.records[3u64].level == "error"
+    assert parsed.records[3u64].top_frame.contains("worker.go:88")
+}
+
+test "detects new, surged, quiet, and service-zero-logs silence caveat" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"payments","level":"info","msg":"processed order ord_1001 in 12ms"}
+{"ts":"2026-12-23T13:01:00Z","service":"payments","level":"info","msg":"processed order ord_1002 in 15ms"}
+{"ts":"2026-12-23T13:02:00Z","service":"payments","level":"warn","msg":"slow query 85ms on shard=1"}
+{"ts":"2026-12-23T13:03:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=1"}
+{"ts":"2026-12-23T13:04:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=2"}
+{"ts":"2026-12-23T13:05:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=3"}
+{"ts":"2026-12-23T13:06:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=4"}
+{"ts":"2026-12-23T13:07:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=5"}
+{"ts":"2026-12-23T13:08:00Z","service":"reconciler","level":"info","msg":"heartbeat ok batch=6"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"payments","level":"info","msg":"processed order ord_2001 in 14ms"}
+{"ts":"2026-12-23T14:01:00Z","service":"payments","level":"info","msg":"processed order ord_2002 in 16ms"}
+{"ts":"2026-12-23T14:02:00Z","service":"payments","level":"warn","msg":"slow query 910ms on shard=1"}
+{"ts":"2026-12-23T14:03:00Z","service":"payments","level":"warn","msg":"slow query 950ms on shard=2"}
+{"ts":"2026-12-23T14:04:00Z","service":"payments","level":"warn","msg":"slow query 980ms on shard=3"}
+{"ts":"2026-12-23T14:05:00Z","service":"payments","level":"warn","msg":"slow query 990ms on shard=4"}
+{"ts":"2026-12-23T14:06:00Z","service":"payments","level":"warn","msg":"slow query 995ms on shard=5"}
+{"ts":"2026-12-23T14:07:00Z","service":"payments","level":"error","error_type":"PoolExhausted","msg":"context deadline exceeded acquiring conn from pool"}
+{"ts":"2026-12-23T14:08:00Z","service":"payments","level":"error","error_type":"PoolExhausted","msg":"context deadline exceeded acquiring conn from pool"}
+"""
+    let b = parse_ndjson_content("base.ndjson", base)
+    let i = parse_ndjson_content("inc.ndjson", inc)
+    let rep = run_diff([b], i, DiffConfig {})
+
+    assert rep.summary.new_groups == 1u64
+    assert rep.summary.surged_groups == 1u64
+    assert rep.summary.quiet_groups == 1u64
+
+    let found_new = false
+    let found_surge = false
+    let found_quiet_caveat = false
+    for g in rep.groups {
+        if g.bucket == "new" && g.error_type == "PoolExhausted" {
+            assert g.inc_count == 2u64
+            assert g.first_seen_line == 8u64
+            found_new = true
+        }
+        if g.bucket == "surged" && g.service == "payments" {
+            assert g.base_count == 1u64
+            assert g.inc_count == 5u64
+            found_surge = true
+        }
+        if g.bucket == "quiet" && g.service == "reconciler" {
+            assert g.silence_caveat == "service_zero_logs_check_collector_or_replicas"
+            found_quiet_caveat = true
+        }
+    }
+    assert found_new
+    assert found_surge
+    assert found_quiet_caveat
+}
+
+test "claim checker catches bad counts, unknown IDs, and unmentioned high anomalies" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"payments","level":"info","msg":"ok 1"}
+{"ts":"2026-12-23T13:05:00Z","service":"payments","level":"info","msg":"ok 2"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"payments","level":"error","msg":"db pool exhausted"}
+{"ts":"2026-12-23T14:01:00Z","service":"payments","level":"error","msg":"db pool exhausted"}
+{"ts":"2026-12-23T14:02:00Z","service":"auth","level":"fatal","msg":"signing key load failed"}
+"""
+    let rep = run_diff([parse_ndjson_content("b.ndjson", base)], parse_ndjson_content("i.ndjson", inc), DiffConfig {})
+
+    // Good claims citing N1 and explaining omission of N2
+    let good = ClaimsInput {
+        hypotheses: [
+            HypothesisClaim {
+                summary: "signing key load failed in auth",
+                confidence: "high",
+                cited_ids: ["N1"],
+                claimed_metrics: [
+                    ClaimedMetric { id: "N1", field: "service", value: "auth" },
+                ],
+                evidence_against: [],
+                disconfirming_check: "check auth secret mount",
+            },
+        ],
+        explained_omissions: ["N2"],
+    }
+    let res_good = check_claims(rep, good)
+    assert res_good.status == "citations_checked"
+    assert res_good.unmentioned_high_anomalies.is_empty()
+    assert res_good.rendered_timeline.len() == 1u64
+
+    // Bad claims: invented ID, wrong count, and omits N2 without explaining
+    let bad = ClaimsInput {
+        hypotheses: [
+            HypothesisClaim {
+                summary: "invented cause",
+                confidence: "high",
+                cited_ids: ["N1", "N99"],
+                claimed_metrics: [
+                    ClaimedMetric { id: "N1", field: "inc_count", value: "999" },
+                ],
+                evidence_against: [],
+                disconfirming_check: "",
+            },
+        ],
+        explained_omissions: [],
+    }
+    let res_bad = check_claims(rep, bad)
+    assert res_bad.status == "citations_failed"
+    assert res_bad.errors.len() == 2u64
+    assert res_bad.unmentioned_high_anomalies.len() == 1u64
+    assert res_bad.unmentioned_high_anomalies[0u64].id == "N2"
+}
+
+test "cli works hermetically with MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("base.ndjson", "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")?
+        std.sys.write_text("inc.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"timeout\"}\n")?
+        let rc = run_cli(["--baseline", "base.ndjson", "--incident", "inc.ndjson", "--compact"])
+        assert rc == 0u8
+    }
+}
+
+test "property: total line conservation and valid 1-indexed line pointers" (seed: u64, mut random: std.Tape) {
+    let n_base = 1u64 + random.pick(12u64)
+    let n_inc = 1u64 + random.pick(12u64)
+
+    let base_buf = std.bytes.Bytes.new()
+    for i in 0u64..n_base {
+        let kind = random.pick(3u64)
+        let line = if kind == 0u64 {
+            "{\"ts\":\"2026-12-23T13:00:0${i % 9u64}Z\",\"service\":\"svc-a\",\"level\":\"info\",\"msg\":\"req req_abc$i took ${i + 10u64}ms\"}\n"
+        } else if kind == 1u64 {
+            "{\"ts\":\"2026-12-23T13:00:0${i % 9u64}Z\",\"service\":\"svc-b\",\"level\":\"warn\",\"msg\":\"retry count=$i\"}\n"
+        } else {
+            "{\"ts\":\"2026-12-23T13:00:0${i % 9u64}Z\",\"service\":\"svc-a\",\"level\":\"info\",\"msg\":\"heartbeat $i\"}\n"
+        }
+        base_buf.push_str(line)
+    }
+
+    let inc_buf = std.bytes.Bytes.new()
+    for i in 0u64..n_inc {
+        let kind = random.pick(4u64)
+        let line = if kind == 0u64 {
+            "{\"ts\":\"2026-12-23T14:00:0${i % 9u64}Z\",\"service\":\"svc-a\",\"level\":\"info\",\"msg\":\"req req_xyz$i took ${i + 20u64}ms\"}\n"
+        } else if kind == 1u64 {
+            "{\"ts\":\"2026-12-23T14:00:0${i % 9u64}Z\",\"service\":\"svc-b\",\"level\":\"warn\",\"msg\":\"retry count=$i\"}\n"
+        } else if kind == 2u64 {
+            "{\"ts\":\"2026-12-23T14:00:0${i % 9u64}Z\",\"service\":\"svc-c\",\"level\":\"error\",\"msg\":\"boom code=$i\"}\n"
+        } else {
+            "{\"ts\":\"2026-12-23T14:00:0${i % 9u64}Z\",\"service\":\"svc-a\",\"level\":\"info\",\"msg\":\"heartbeat $i\"}\n"
+        }
+        inc_buf.push_str(line)
+    }
+
+    let b_txt = base_buf.to_str()?
+    let i_txt = inc_buf.to_str()?
+    let b_parsed = parse_ndjson_content("b.ndjson", b_txt)
+    let i_parsed = parse_ndjson_content("i.ndjson", i_txt)
+
+    let cfg = DiffConfig { include_stable: true, top: 100u64 }
+    let rep = run_diff([b_parsed], i_parsed, cfg)
+
+    // Total counts across all clusters must conserve exact input record counts.
+    let sum_b: u64 = 0u64
+    let sum_i: u64 = 0u64
+    for g in rep.groups {
+        sum_b += g.base_count
+        sum_i += g.inc_count
+        for s in g.sample_lines {
+            assert s.line_no >= 1u64
+            if s.source == "i.ndjson" {
+                assert s.line_no <= n_inc
+            } else {
+                assert s.line_no <= n_base
+            }
+        }
+    }
+    assert sum_b == n_base
+    assert sum_i == n_inc
+}
+
+test "multi-baseline reports agreement across both baselines" {
+    let b1 = """
+{"ts":"2026-12-23T12:00:00Z","service":"api","level":"info","msg":"req ok 10ms"}
+{"ts":"2026-12-23T12:05:00Z","service":"api","level":"warn","msg":"cache miss key=a"}
+"""
+    let b2 = """
+{"ts":"2026-12-22T14:00:00Z","service":"api","level":"info","msg":"req ok 11ms"}
+{"ts":"2026-12-22T14:05:00Z","service":"api","level":"warn","msg":"cache miss key=b"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"req ok 12ms"}
+{"ts":"2026-12-23T14:01:00Z","service":"api","level":"error","msg":"upstream reset by peer"}
+{"ts":"2026-12-23T14:02:00Z","service":"api","level":"error","msg":"upstream reset by peer"}
+{"ts":"2026-12-23T14:05:00Z","service":"api","level":"error","msg":"upstream reset by peer"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b1.ndjson", b1), parse_ndjson_content("b2.ndjson", b2)],
+        parse_ndjson_content("inc.ndjson", inc),
+        DiffConfig {},
+    )
+    assert rep.summary.baseline_count == 2u64
+    assert rep.summary.new_groups == 1u64
+    assert rep.groups[0u64].id == "N1"
+    assert rep.groups[0u64].baseline_agreement == "2/2"
+}
