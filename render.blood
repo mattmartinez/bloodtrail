@@ -486,37 +486,54 @@ priv fn push_mixed_footer(mut out: std.bytes.Bytes, mixed: [ReceiptGroup], color
     }
 }
 
-pub fn render_story_report(rep: DiffReport, color: bool) -> str {
-    let out = std.bytes.Bytes.new()
-    let (inc_hdr, windows_differ) = format_incident_header(rep, color)
-    out.push_str(inc_hdr)
+@derive(Copy)
+priv struct StoryFormatOpts {
+    pub windows_differ: bool,
+    pub color: bool,
+}
 
-    let anomalies: Vec<ReceiptGroup> = []
-    let mixed_groups: Vec<ReceiptGroup> = []
-    for g in rep.groups {
-        if g.bucket == "mixed" {
-            mixed_groups.push(g.clone())
-        } else if g.bucket != "stable" {
-            anomalies.push(g.clone())
-        }
+priv struct VisibleBeats {
+    pub shown: Vec<StoryBeat>,
+    pub not_shown_ids: Vec<str>,
+}
+
+priv fn render_empty_story_body(mut out: std.bytes.Bytes, mixed_groups: [ReceiptGroup], color: bool) {
+    out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
+    out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
+    if mixed_groups.is_empty() {
+        out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
+    } else {
+        out.push_str("No agreed new, surged, or quiet log groups matched across all baselines.\n\n")
+        push_mixed_footer(mut out, mixed_groups, color)
     }
+    out.push_str("\n${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
+}
 
-    if anomalies.is_empty() {
-        out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
-        out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
-        if mixed_groups.is_empty() {
-            out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
-        } else {
-            out.push_str("No agreed new, surged, or quiet log groups matched across all baselines.\n\n")
-            push_mixed_footer(mut out, mixed_groups.view_of(), color)
-        }
-        out.push_str("\n${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
-        return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+priv fn fold_into_beat(mut beat: StoryBeat, g: ReceiptGroup, g_ns: Option<i64>) {
+    if g.score > beat.max_score { beat.max_score = g.score }
+    let swap_lead = if beat.lead.bucket == "quiet" {
+        beat.lead_ns is .None && g.score > beat.lead.score
+    } else if beat.is_one_off_burst {
+        false
+    } else {
+        template_prefers(g, beat.lead.level, beat.lead.template)
     }
+    if swap_lead {
+        let old_id = beat.lead.id.clone()
+        beat.related_ids.push(old_id)
+        beat.lead = g.clone()
+        beat.lead_ns = g_ns
+        return
+    }
+    beat.related_ids.push(g.id.clone())
+    if beat.is_one_off_burst {
+        beat.last_burst_template = g.template.clone()
+        beat.last_burst_ns = g_ns
+        beat.last_burst_line = g.event_line
+    }
+}
 
-    let chrono: Vec<ReceiptGroup> = anomalies.clone()
-    chrono.sort_by({ a, b => cmp_receipts_time(a, b) })
-
+priv fn build_story_beats(chrono: [ReceiptGroup]) -> Vec<StoryBeat> {
     let beats: Vec<StoryBeat> = []
     for g in chrono {
         let g_ns = parse_ts_str(g.event_ts)
@@ -528,27 +545,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                 break
             }
             if can_fold_into_beat(beats[bi], g, g_ns) {
-                if g.score > beats[bi].max_score { beats[bi].max_score = g.score }
-                let swap_lead = if beats[bi].lead.bucket == "quiet" {
-                    beats[bi].lead_ns is .None && g.score > beats[bi].lead.score
-                } else if beats[bi].is_one_off_burst {
-                    false
-                } else {
-                    template_prefers(g, beats[bi].lead.level, beats[bi].lead.template)
-                }
-                if swap_lead {
-                    let old_id = beats[bi].lead.id.clone()
-                    beats[bi].related_ids.push(old_id)
-                    beats[bi].lead = g.clone()
-                    beats[bi].lead_ns = g_ns
-                } else {
-                    beats[bi].related_ids.push(g.id.clone())
-                    if beats[bi].is_one_off_burst {
-                        beats[bi].last_burst_template = g.template.clone()
-                        beats[bi].last_burst_ns = g_ns
-                        beats[bi].last_burst_line = g.event_line
-                    }
-                }
+                fold_into_beat(mut beats[bi], g, g_ns)
                 merged = true
                 break
             }
@@ -567,7 +564,10 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
             })
         }
     }
+    beats
+}
 
+priv fn pick_loudest_group(anomalies: [ReceiptGroup]) -> ReceiptGroup {
     let loudest = anomalies[0u64].clone()
     for g in anomalies {
         let g_err = level_priority(g.level) >= 3u64
@@ -576,8 +576,15 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
             loudest = g.clone()
         }
     }
+    loudest
+}
 
-    let first_lead = chrono[0u64].clone()
+priv fn push_story_headline(
+    mut out: std.bytes.Bytes,
+    first_lead: ReceiptGroup,
+    loudest: ReceiptGroup,
+    opts: StoryFormatOpts,
+) {
     let first_label = if first_lead.bucket == "quiet" && first_lead.inc_count > 0u64 {
         "${first_lead.service} (last seen): ${trunc_smart(first_lead.template, 62u64)}"
     } else if first_lead.bucket == "quiet" {
@@ -586,66 +593,72 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         "${first_lead.service}: ${trunc_smart(first_lead.template, 72u64)}"
     }
     let loud_label = if loudest.bucket == "quiet" {
-        "${loudest.service}, quiet (${fmt_delta_pair(loudest, windows_differ)}): ${trunc_smart(loudest.template, 56u64)}"
+        "${loudest.service}, quiet (${fmt_delta_pair(loudest, opts.windows_differ)}): ${trunc_smart(loudest.template, 56u64)}"
     } else {
         "${loudest.service}, ${loudest.inc_count}x ${trunc_smart(loudest.template, 64u64)}"
     }
-    let loud_hdr_code = if level_priority(loudest.level) >= 3u64 {
+    let loud_prio = level_priority(loudest.level)
+    let loud_hdr_code = if loud_prio >= 3u64 {
         "1;31"
-    } else if loudest.bucket == "quiet" || level_priority(loudest.level) == 2u64 {
+    } else if loudest.bucket == "quiet" || loud_prio == 2u64 {
         "1;33"
     } else {
         "1;36"
     }
-    let loud_val_code = if level_priority(loudest.level) >= 3u64 {
+    let loud_val_code = if loud_prio >= 3u64 {
         "31"
-    } else if loudest.bucket == "quiet" || level_priority(loudest.level) == 2u64 {
+    } else if loudest.bucket == "quiet" || loud_prio == 2u64 {
         "33"
     } else {
         ""
     }
-    out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint(first_label, "1", color)}\n")
-    out.push_str("${paint("LOUDEST", loud_hdr_code, color)}        ${paint(loud_label, loud_val_code, color)}\n\n")
+    out.push_str("${paint("CHANGED FIRST", "1;36", opts.color)}  ${paint(first_label, "1", opts.color)}\n")
+    out.push_str("${paint("LOUDEST", loud_hdr_code, opts.color)}        ${paint(loud_label, loud_val_code, opts.color)}\n\n")
+}
 
-    let shown_beats: Vec<StoryBeat> = []
-    let not_shown_ids: Vec<str> = []
+priv fn find_first_error_ns(beats: [StoryBeat]) -> Option<i64> {
     let first_err_ns: Option<i64> = .None
     for b in beats {
-        if level_priority(b.lead.level) >= 3u64 {
-            if b.lead_ns is .Some(t) {
-                let earlier = match first_err_ns {
-                    .None => true
-                    .Some(cur) => t < cur
-                }
-                if earlier {
-                    first_err_ns = .Some(t)
-                }
+        if level_priority(b.lead.level) < 3u64 { continue }
+        if b.lead_ns is .Some(t) {
+            let earlier = match first_err_ns {
+                .None => true
+                .Some(cur) => t < cur
+            }
+            if earlier {
+                first_err_ns = .Some(t)
             }
         }
     }
+    first_err_ns
+}
 
+priv fn is_late_singleton_info(idx: u64, b: StoryBeat, first_err_ns: Option<i64>) -> bool {
+    if idx == 0u64 || !b.is_one_off_burst || !b.related_ids.is_empty() {
+        return false
+    }
+    if b.lead.inc_count != 1u64 || level_priority(b.lead.level) > 1u64 {
+        return false
+    }
+    let .Some(e0) = first_err_ns else { return false }
+    let .Some(bt) = b.lead_ns else { return false }
+    bt > e0 && (bt - e0) > 30_000_000_000i64
+}
+
+priv fn select_visible_beats(beats: [StoryBeat]) -> VisibleBeats {
+    let first_err_ns = find_first_error_ns(beats)
     let kept_beats: Vec<StoryBeat> = []
+    let not_shown_ids: Vec<str> = []
     for idx in 0u64..beats.len() {
         let b = beats[idx]
-        let is_late_singleton_info = if idx > 0u64 && b.is_one_off_burst &&
-            b.related_ids.is_empty() && b.lead.inc_count == 1u64 && level_priority(b.lead.level) <= 1u64 {
-            match first_err_ns {
-                .Some(e0) => match b.lead_ns {
-                    .Some(bt) => bt > e0 && (bt - e0) > 30_000_000_000i64
-                    .None => false
-                }
-                .None => false
-            }
-        } else {
-            false
-        }
-        if is_late_singleton_info {
+        if is_late_singleton_info(idx, b, first_err_ns) {
             not_shown_ids.push(b.lead.id.clone())
         } else {
             kept_beats.push(b.clone())
         }
     }
 
+    let shown_beats: Vec<StoryBeat> = []
     if kept_beats.len() <= 7u64 {
         for b in kept_beats {
             shown_beats.push(b.clone())
@@ -653,9 +666,8 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     } else {
         let ranked = kept_beats.clone()
         ranked.sort_by({ a, b => cmp_beats_by_importance(a, b) })
-        let keep_first_id = beats[0u64].lead.id.clone()
         let picked_ids: Set<str> = Set.new()
-        picked_ids.insert(keep_first_id.clone())
+        picked_ids.insert(beats[0u64].lead.id.clone())
         shown_beats.push(beats[0u64].clone())
         for b in ranked {
             let k = b.lead.id.clone()
@@ -672,63 +684,69 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         }
     }
     shown_beats.sort_by({ a, b => cmp_beats_by_time(a, b) })
+    VisibleBeats { shown: shown_beats, not_shown_ids: not_shown_ids }
+}
 
-    let win_start = parse_ts_str(rep.summary.incident_start_ts)
-    for b in shown_beats {
-        let g = b.lead
-        let off = fmt_offset(win_start, b.lead_ns)
-        let desc = format_beat_desc(b, windows_differ, 64u64)
-        let cnt = if g.bucket == "quiet" || b.is_one_off_burst { "" } else { "${g.inc_count}" }
-        let line_col = if g.event_line > 0u64 { "L${g.event_line}" } else { "-" }
-        let off_s = paint(pad_right(off, 7u64), if off == "absent" { "33" } else { "36" }, color)
-        let svc_s = paint(pad_right(g.service, 18u64), "1", color)
-        let desc_s = paint(pad_right(desc, 64u64), beat_desc_color(g.level, g.bucket), color)
-        let cnt_s = if cnt.is_empty() {
-            pad_left(cnt, 6u64)
-        } else {
-            paint(pad_left(cnt, 6u64), beat_count_color(g.level, g.bucket), color)
-        }
-        let id_s = paint(pad_right(g.id, 4u64), "2", color)
-        let line_s = paint(line_col, "2", color)
-        out.push_str("$off_s $svc_s $desc_s $cnt_s  $id_s $line_s\n")
-        if !b.related_ids.is_empty() {
-            let rel_joined = std.text.join(b.related_ids, ", ")
-            let rel_note = if b.is_one_off_burst && !b.last_burst_template.is_empty() && b.last_burst_template != g.template {
-                let last_off = fmt_offset(win_start, b.last_burst_ns)
-                let last_ln = if b.last_burst_line > 0u64 { " L${b.last_burst_line}" } else { "" }
-                "+${b.related_ids.len()} related: $rel_joined (last $last_off$last_ln: ${trunc_smart(b.last_burst_template, 44u64)})"
-            } else {
-                "+${b.related_ids.len()} related: $rel_joined"
-            }
-            out.push_str("                           ${paint(rel_note, "2", color)}\n")
-        }
+priv fn push_story_beat_row(mut out: std.bytes.Bytes, b: StoryBeat, win_start: Option<i64>, opts: StoryFormatOpts) {
+    let g = b.lead
+    let off = fmt_offset(win_start, b.lead_ns)
+    let desc = format_beat_desc(b, opts.windows_differ, 64u64)
+    let cnt = if g.bucket == "quiet" || b.is_one_off_burst { "" } else { "${g.inc_count}" }
+    let line_col = if g.event_line > 0u64 { "L${g.event_line}" } else { "-" }
+    let off_s = paint(pad_right(off, 7u64), if off == "absent" { "33" } else { "36" }, opts.color)
+    let svc_s = paint(pad_right(g.service, 18u64), "1", opts.color)
+    let desc_s = paint(pad_right(desc, 64u64), beat_desc_color(g.level, g.bucket), opts.color)
+    let cnt_s = if cnt.is_empty() {
+        pad_left(cnt, 6u64)
+    } else {
+        paint(pad_left(cnt, 6u64), beat_count_color(g.level, g.bucket), opts.color)
     }
+    let id_s = paint(pad_right(g.id, 4u64), "2", opts.color)
+    let line_s = paint(line_col, "2", opts.color)
+    out.push_str("$off_s $svc_s $desc_s $cnt_s  $id_s $line_s\n")
+    if b.related_ids.is_empty() {
+        return
+    }
+    let rel_joined = std.text.join(b.related_ids, ", ")
+    let rel_note = if b.is_one_off_burst && !b.last_burst_template.is_empty() && b.last_burst_template != g.template {
+        let last_off = fmt_offset(win_start, b.last_burst_ns)
+        let last_ln = if b.last_burst_line > 0u64 { " L${b.last_burst_line}" } else { "" }
+        "+${b.related_ids.len()} related: $rel_joined (last $last_off$last_ln: ${trunc_smart(b.last_burst_template, 44u64)})"
+    } else {
+        "+${b.related_ids.len()} related: $rel_joined"
+    }
+    out.push_str("                           ${paint(rel_note, "2", opts.color)}\n")
+}
 
+priv fn find_min_error_tail(anomalies: [ReceiptGroup]) -> Option<i64> {
     let min_err_tail: Option<i64> = .None
     for g in anomalies {
-        if level_priority(g.level) >= 3u64 {
-            if g.last_seen_before_end_secs is .Some(secs) {
-                let closer = match min_err_tail {
-                    .None => true
-                    .Some(cur) => secs < cur
-                }
-                if closer {
-                    min_err_tail = .Some(secs)
-                }
+        if level_priority(g.level) < 3u64 { continue }
+        if g.last_seen_before_end_secs is .Some(secs) {
+            let closer = match min_err_tail {
+                .None => true
+                .Some(cur) => secs < cur
+            }
+            if closer {
+                min_err_tail = .Some(secs)
             }
         }
     }
-    if min_err_tail is .Some(secs) {
-        let tail_note = "last error ${fmt_dur_secs(secs)} before log ends"
-        let tail_code = if secs <= 30i64 { "31" } else { "2" }
-        out.push_str("                           ${paint(tail_note, tail_code, color)}\n")
-    }
+    min_err_tail
+}
 
+priv fn push_story_footer(
+    mut out: std.bytes.Bytes,
+    rep: DiffReport,
+    mixed_groups: [ReceiptGroup],
+    not_shown_ids: Vec<str>,
+    color: bool,
+) {
     out.push_str("\n")
     for mm in rep.mismatches {
         out.push_str("${paint("DOESN'T LINE UP", "1;33", color)}  ${paint(mm, "33", color)}\n")
     }
-    push_mixed_footer(mut out, mixed_groups.view_of(), color)
+    push_mixed_footer(mut out, mixed_groups, color)
     if !not_shown_ids.is_empty() && rep.summary.omitted_by_top > 0u64 {
         let joined = std.text.join(not_shown_ids, ", ")
         out.push_str("${paint("NOT SHOWN        $joined (+${rep.summary.omitted_by_top} cut by --top)", "2", color)}\n")
@@ -739,7 +757,49 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         out.push_str("${paint("NOT SHOWN        ${rep.summary.omitted_by_top} groups cut by --top", "2", color)}\n")
     }
     out.push_str("${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
+}
 
+pub fn render_story_report(rep: DiffReport, color: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let (inc_hdr, windows_differ) = format_incident_header(rep, color)
+    out.push_str(inc_hdr)
+
+    let anomalies: Vec<ReceiptGroup> = []
+    let mixed_groups: Vec<ReceiptGroup> = []
+    for g in rep.groups {
+        if g.bucket == "mixed" {
+            mixed_groups.push(g.clone())
+        } else if g.bucket != "stable" {
+            anomalies.push(g.clone())
+        }
+    }
+
+    if anomalies.is_empty() {
+        render_empty_story_body(mut out, mixed_groups.view_of(), color)
+        return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+    }
+
+    let chrono: Vec<ReceiptGroup> = anomalies.clone()
+    chrono.sort_by({ a, b => cmp_receipts_time(a, b) })
+
+    let opts = StoryFormatOpts { windows_differ: windows_differ, color: color }
+    let beats = build_story_beats(chrono.view_of())
+    let loudest = pick_loudest_group(anomalies.view_of())
+    push_story_headline(mut out, chrono[0u64], loudest, opts)
+
+    let visible = select_visible_beats(beats.view_of())
+    let win_start = parse_ts_str(rep.summary.incident_start_ts)
+    for b in visible.shown {
+        push_story_beat_row(mut out, b, win_start, opts)
+    }
+
+    if find_min_error_tail(anomalies.view_of()) is .Some(secs) {
+        let tail_note = "last error ${fmt_dur_secs(secs)} before log ends"
+        let tail_code = if secs <= 30i64 { "31" } else { "2" }
+        out.push_str("                           ${paint(tail_note, tail_code, color)}\n")
+    }
+
+    push_story_footer(mut out, rep, mixed_groups.view_of(), visible.not_shown_ids, color)
     try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
 }
 

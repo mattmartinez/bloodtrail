@@ -125,140 +125,199 @@ priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if ok { 0u8 } else { 1u8 }
 }
 
-priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let base_paths: Vec<str> = []
-    let inc_path = ""
-    let cfg = DiffConfig {}
-    let compact = false
-    let format = "json"
-    let color_mode = std.sys.ColorMode.Auto
-    let i: u64 = 0u64
+priv struct DiffCliArgs {
+    pub base_paths: Vec<str> = [],
+    pub inc_path: str = "",
+    pub cfg: DiffConfig = DiffConfig {},
+    pub compact: bool = false,
+    pub format: str = "json",
+    pub color_mode: std.sys.ColorMode = std.sys.ColorMode.Auto,
+}
 
+@derive(Copy)
+priv enum FlagStep {
+    Advance(u64),
+    Unknown,
+    Err,
+}
+
+priv fn require_flag_value(args: [str], idx: u64, flag: str) -> Option<str> needs { std.sys.Stdio } {
+    if idx + 1u64 >= args.len() {
+        write_err("missing value for $flag")
+        return .None
+    }
+    .Some(args[idx + 1u64].clone())
+}
+
+priv fn parse_u64_flag(args: [str], idx: u64, flag: str) -> Option<u64> needs { std.sys.Stdio } {
+    let .Some(raw) = require_flag_value(args, idx, flag) else { return .None }
+    try { .Some(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => { write_err("invalid $flag"); .None }
+        std.Overflow { .. } => { write_err("invalid $flag"); .None }
+    }
+}
+
+priv fn parse_f64_flag(args: [str], idx: u64, flag: str) -> Option<f64> needs { std.sys.Stdio } {
+    let .Some(raw) = require_flag_value(args, idx, flag) else { return .None }
+    try { .Some(std.num.parse_f64(raw)?) } catch {
+        std.Malformed { .. } => { write_err("invalid $flag"); .None }
+    }
+}
+
+priv fn try_parse_input_flag(args: [str], i: u64, mut cli: DiffCliArgs) -> FlagStep needs { std.sys.Stdio } {
+    let a = args[i]
+    if a == "--baseline" || a == "-b" {
+        let .Some(v) = require_flag_value(args, i, a) else { return FlagStep.Err }
+        cli.base_paths.push(v)
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--incident" || a == "-i" {
+        let .Some(v) = require_flag_value(args, i, a) else { return FlagStep.Err }
+        cli.inc_path = v
+        return FlagStep.Advance(2u64)
+    }
+    FlagStep.Unknown
+}
+
+priv fn try_parse_numeric_flag(args: [str], i: u64, mut cfg: DiffConfig) -> FlagStep needs { std.sys.Stdio } {
+    let a = args[i]
+    if a == "--top" {
+        let .Some(v) = parse_u64_flag(args, i, "--top") else { return FlagStep.Err }
+        cfg.top = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--min-new" {
+        let .Some(v) = parse_u64_flag(args, i, "--min-new") else { return FlagStep.Err }
+        cfg.min_new = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--min-surge" {
+        let .Some(v) = parse_u64_flag(args, i, "--min-surge") else { return FlagStep.Err }
+        cfg.min_surge = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--min-quiet" {
+        let .Some(v) = parse_u64_flag(args, i, "--min-quiet") else { return FlagStep.Err }
+        cfg.min_quiet_base = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--surge-ratio" {
+        let .Some(v) = parse_f64_flag(args, i, "--surge-ratio") else { return FlagStep.Err }
+        cfg.surge_ratio = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--baseline-secs" {
+        let .Some(v) = parse_f64_flag(args, i, "--baseline-secs") else { return FlagStep.Err }
+        cfg.baseline_secs_override = v
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--incident-secs" {
+        let .Some(v) = parse_f64_flag(args, i, "--incident-secs") else { return FlagStep.Err }
+        cfg.incident_secs_override = v
+        return FlagStep.Advance(2u64)
+    }
+    FlagStep.Unknown
+}
+
+priv fn parse_color_arg(raw: str) -> Option<std.sys.ColorMode> needs { std.sys.Stdio } {
+    let .Some(cm) = parse_color_mode(raw) else {
+        write_err("invalid --color '$raw' (expected auto, always, or never)")
+        return .None
+    }
+    .Some(cm)
+}
+
+priv fn try_parse_output_flag(args: [str], i: u64, mut cli: DiffCliArgs) -> FlagStep needs { std.sys.Stdio } {
+    let a = args[i]
+    if a == "--include-stable" {
+        cli.cfg.include_stable = true
+        return FlagStep.Advance(1u64)
+    }
+    if a == "--timeline" {
+        cli.cfg.timeline_order = true
+        return FlagStep.Advance(1u64)
+    }
+    if a == "--compact" {
+        cli.compact = true
+        return FlagStep.Advance(1u64)
+    }
+    if a == "--format" || a == "-f" {
+        let .Some(fv) = require_flag_value(args, i, a) else { return FlagStep.Err }
+        if fv != "json" && fv != "text" && fv != "story" {
+            write_err("invalid --format '$fv' (expected json, text, or story)")
+            return FlagStep.Err
+        }
+        cli.format = fv
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--color" {
+        let .Some(raw) = require_flag_value(args, i, "--color") else { return FlagStep.Err }
+        let .Some(cm) = parse_color_arg(raw) else { return FlagStep.Err }
+        cli.color_mode = cm
+        return FlagStep.Advance(2u64)
+    }
+    if a.starts_with("--color=") {
+        let .Some(cm) = parse_color_arg(a[8u64..a.len()]) else { return FlagStep.Err }
+        cli.color_mode = cm
+        return FlagStep.Advance(1u64)
+    }
+    FlagStep.Unknown
+}
+
+priv fn parse_diff_args(args: [str]) -> Option<DiffCliArgs> needs { std.sys.Stdio } {
+    let cli = DiffCliArgs {}
+    let i: u64 = 0u64
     while i < args.len() {
-        let a = args[i]
-        if a == "--baseline" || a == "-b" {
-            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
-            base_paths.push(args[i + 1u64].clone())
-            i += 2u64
-        } else if a == "--incident" || a == "-i" {
-            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
-            inc_path = args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--top" {
-            if i + 1u64 >= args.len() { write_err("missing value for --top"); return 2u8 }
-            cfg.top = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --top"); return 2u8 }
-                std.Overflow { .. } => { write_err("invalid --top"); return 2u8 }
+        let step = match try_parse_input_flag(args, i, mut cli) {
+            .Unknown => match try_parse_numeric_flag(args, i, mut cli.cfg) {
+                .Unknown => try_parse_output_flag(args, i, mut cli)
+                other => other
             }
-            i += 2u64
-        } else if a == "--min-new" {
-            if i + 1u64 >= args.len() { write_err("missing value for --min-new"); return 2u8 }
-            cfg.min_new = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --min-new"); return 2u8 }
-                std.Overflow { .. } => { write_err("invalid --min-new"); return 2u8 }
+            other => other
+        }
+        match step {
+            .Advance(n) => { i += n }
+            .Err => { return .None }
+            .Unknown => {
+                write_err("unknown argument '${args[i]}'")
+                return .None
             }
-            i += 2u64
-        } else if a == "--min-surge" {
-            if i + 1u64 >= args.len() { write_err("missing value for --min-surge"); return 2u8 }
-            cfg.min_surge = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --min-surge"); return 2u8 }
-                std.Overflow { .. } => { write_err("invalid --min-surge"); return 2u8 }
-            }
-            i += 2u64
-        } else if a == "--surge-ratio" {
-            if i + 1u64 >= args.len() { write_err("missing value for --surge-ratio"); return 2u8 }
-            cfg.surge_ratio = try { std.num.parse_f64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --surge-ratio"); return 2u8 }
-            }
-            i += 2u64
-        } else if a == "--min-quiet" {
-            if i + 1u64 >= args.len() { write_err("missing value for --min-quiet"); return 2u8 }
-            cfg.min_quiet_base = try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --min-quiet"); return 2u8 }
-                std.Overflow { .. } => { write_err("invalid --min-quiet"); return 2u8 }
-            }
-            i += 2u64
-        } else if a == "--baseline-secs" {
-            if i + 1u64 >= args.len() { write_err("missing value for --baseline-secs"); return 2u8 }
-            cfg.baseline_secs_override = try { std.num.parse_f64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --baseline-secs"); return 2u8 }
-            }
-            i += 2u64
-        } else if a == "--incident-secs" {
-            if i + 1u64 >= args.len() { write_err("missing value for --incident-secs"); return 2u8 }
-            cfg.incident_secs_override = try { std.num.parse_f64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => { write_err("invalid --incident-secs"); return 2u8 }
-            }
-            i += 2u64
-        } else if a == "--include-stable" {
-            cfg.include_stable = true
-            i += 1u64
-        } else if a == "--timeline" {
-            cfg.timeline_order = true
-            i += 1u64
-        } else if a == "--format" || a == "-f" {
-            if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
-            let fv = args[i + 1u64].clone()
-            if fv != "json" && fv != "text" && fv != "story" {
-                write_err("invalid --format '$fv' (expected json, text, or story)")
-                return 2u8
-            }
-            format = fv
-            i += 2u64
-        } else if a == "--color" {
-            if i + 1u64 >= args.len() { write_err("missing value for --color"); return 2u8 }
-            let .Some(cm) = parse_color_mode(args[i + 1u64]) else {
-                write_err("invalid --color '${args[i + 1u64]}' (expected auto, always, or never)")
-                return 2u8
-            }
-            color_mode = cm
-            i += 2u64
-        } else if a.starts_with("--color=") {
-            let cv = a[8u64..a.len()]
-            let .Some(cm) = parse_color_mode(cv) else {
-                write_err("invalid --color '$cv' (expected auto, always, or never)")
-                return 2u8
-            }
-            color_mode = cm
-            i += 1u64
-        } else if a == "--compact" {
-            compact = true
-            i += 1u64
-        } else {
-            write_err("unknown argument '$a'")
-            return 2u8
         }
     }
-
-    if base_paths.is_empty() || inc_path.is_empty() {
+    if cli.base_paths.is_empty() || cli.inc_path.is_empty() {
         write_err("requires at least one --baseline <FILE> and one --incident <FILE>")
-        return 2u8
+        return .None
     }
+    .Some(cli)
+}
+
+priv fn load_log_file(role: str, path: str) -> Option<ParsedLogFile> needs { std.sys.Fs, std.sys.Stdio } {
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { write_err("failed to read $role $path"); return .None }
+        std.Malformed { .. } => { write_err("invalid UTF-8 in $role $path"); return .None }
+    }
+    .Some(parse_ndjson_content(path, txt))
+}
+
+priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cli) = parse_diff_args(args) else { return 2u8 }
 
     let baselines: Vec<ParsedLogFile> = []
-    for bp in base_paths {
-        let txt = try { std.sys.Fs.read_text(bp)? } catch {
-            std.sys.IoError { .. } => { write_err("failed to read baseline $bp"); return 1u8 }
-            std.Malformed { .. } => { write_err("invalid UTF-8 in baseline $bp"); return 1u8 }
-        }
-        baselines.push(parse_ndjson_content(bp, txt))
+    for bp in cli.base_paths {
+        let .Some(parsed) = load_log_file("baseline", bp) else { return 1u8 }
+        baselines.push(parsed)
     }
+    let .Some(inc_parsed) = load_log_file("incident", cli.inc_path) else { return 1u8 }
 
-    let inc_txt = try { std.sys.Fs.read_text(inc_path)? } catch {
-        std.sys.IoError { .. } => { write_err("failed to read incident $inc_path"); return 1u8 }
-        std.Malformed { .. } => { write_err("invalid UTF-8 in incident $inc_path"); return 1u8 }
-    }
-    let inc_parsed = parse_ndjson_content(inc_path, inc_txt)
-
-    let timeline_order = cfg.timeline_order
-    let report = run_diff(baselines, inc_parsed, cfg)
-    let use_color = resolve_color(color_mode)
-    let out = if format == "story" {
+    let timeline_order = cli.cfg.timeline_order
+    let report = run_diff(baselines, inc_parsed, cli.cfg)
+    let use_color = resolve_color(cli.color_mode)
+    let out = if cli.format == "story" {
         render_story_report(report, use_color)
-    } else if format == "text" {
+    } else if cli.format == "text" {
         render_text_report(report, TextRenderOptions { timeline_order, color: use_color })
     } else {
-        encode_out(report, compact)
+        encode_out(report, cli.compact)
     }
     let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
     0u8
