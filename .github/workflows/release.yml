@@ -135,6 +135,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Checkout history for changelog
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
       - name: Download all release tarballs
         uses: actions/download-artifact@v8
         with:
@@ -142,7 +147,7 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Compute checksums and publish GitHub Release
+      - name: Build release notes, checksums, and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -151,10 +156,58 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
+
+          python3 - "${TAG}" "${GITHUB_REPOSITORY}" > /tmp/release-notes.md <<'PY'
+          import os, subprocess, sys
+
+          tag, repo = sys.argv[1], sys.argv[2]
+
+          def extract_changelog_section(path, version):
+              if not os.path.isfile(path):
+                  return ""
+              lines = open(path, encoding="utf-8").read().splitlines()
+              headers = {f"## {version}", f"## {version.lstrip('v')}"}
+              collecting = False
+              out = []
+              for ln in lines:
+                  if ln.strip() in headers:
+                      collecting = True
+                      continue
+                  if collecting and ln.startswith("## "):
+                      break
+                  if collecting:
+                      out.append(ln)
+              return "\n".join(out).strip()
+
+          notes = extract_changelog_section("CHANGELOG.md", tag)
+          if not notes:
+              prev = ""
+              try:
+                  prev = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+              except subprocess.CalledProcessError:
+                  prev = ""
+              rev_range = f"{prev}..{tag}" if prev else tag
+              commits = subprocess.check_output(
+                  ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
+                  text=True,
+              ).strip()
+              parts = ["### Changes", "", commits or "- Maintenance release."]
+              if prev:
+                  parts.extend(["", f"Full diff: https://github.com/{repo}/compare/{prev}...{tag}"])
+              notes = "\n".join(parts)
+
+          print(notes)
+          PY
+
+          cat /tmp/release-notes.md
           cd release-assets
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
           gh release create "${TAG}" *.tar.gz SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "bloodtrail ${TAG}" \
-            --generate-notes
+            --notes-file /tmp/release-notes.md
