@@ -35,10 +35,22 @@ jobs:
           blood test
           blood --json lint | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d, indent=2)); sys.exit(0 if d['count'] == 0 else 1)"
 
+      - name: Install Clang 19+ and lld for WebAssembly
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          if apt-cache show clang-20 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq clang-20 lld-20
+            echo "BLOOD_CC=$(command -v clang-20)" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=$(command -v wasm-ld-20)" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y -qq clang-19 lld-19
+            echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=$(command -v wasm-ld-19)" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release binary and WebAssembly module
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq lld
           blood build --release -o ./bloodtrail
           blood build bloodtrail --release --target wasm32-unknown-unknown --emit cdylib -o ./bloodtrail.wasm
           ls -lh ./bloodtrail ./bloodtrail.wasm

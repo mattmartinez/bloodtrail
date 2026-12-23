@@ -37,7 +37,7 @@ blood build --release -o ./bloodtrail
 blood build bloodtrail --release --target wasm32-unknown-unknown --emit cdylib -o ./bloodtrail.wasm
 ```
 
-Building `bloodtrail.wasm` requires `wasm-ld` from `lld` (or `BLOOD_WASM_LD` pointed at an existing `wasm-ld`).
+Building `bloodtrail.wasm` requires Clang 19 or newer and `wasm-ld` from `lld` (set `BLOOD_CC` and `BLOOD_WASM_LD` if they are not the default `clang` and `wasm-ld`).
 
 ### Prebuilt releases and Intel macOS
 

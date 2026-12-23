@@ -81,11 +81,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Blood 0.0.20 and lld
+      - name: Install Blood 0.0.20, Clang 19+, and lld
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lld
+          if apt-cache show clang-20 >/dev/null 2>&1; then
+            sudo apt-get install -y -qq clang-20 lld-20
+            echo "BLOOD_CC=$(command -v clang-20)" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=$(command -v wasm-ld-20)" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y -qq clang-19 lld-19
+            echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+            echo "BLOOD_WASM_LD=$(command -v wasm-ld-19)" >> "$GITHUB_ENV"
+          fi
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
           sh /tmp/blood-install.sh --version 0.0.20
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
