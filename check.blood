@@ -205,14 +205,14 @@ pub fn check_claims(report: DiffReport, claims: ClaimsInput) -> CheckResult {
             let g = report.groups[gi]
             timeline.push(TimelineEntry {
                 id: g.id.clone(),
-                ts: g.first_seen_ts.clone(),
+                ts: g.event_ts.clone(),
                 bucket: g.bucket.clone(),
                 service: g.service.clone(),
                 level: g.level.clone(),
                 base_count: g.base_count,
                 inc_count: g.inc_count,
                 rate_ratio: g.rate_ratio,
-                first_line: g.first_seen_line,
+                first_line: g.event_line,
                 template: g.template.clone(),
             })
         }

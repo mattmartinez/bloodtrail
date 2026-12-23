@@ -19,8 +19,8 @@ priv fn usage_text() -> str {
       --baseline-secs <F>        Override baseline window duration in seconds
       --incident-secs <F>        Override incident window duration in seconds
       --include-stable           Include stable (non-anomalous) groups in output
-      --format <json|text>       Output format (default: json)
-      --timeline                 Sort output groups chronologically by first seen time
+      --format <json|text|story> Output format (default: json)
+      --timeline                 Sort output groups chronologically by event time
       --compact                  Emit single-line JSON instead of pretty-printed JSON
       -h, --help                 Show this help
     """
@@ -193,8 +193,8 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         } else if a == "--format" || a == "-f" {
             if i + 1u64 >= args.len() { write_err("missing value for $a"); return 2u8 }
             let fv = args[i + 1u64].clone()
-            if fv != "json" && fv != "text" {
-                write_err("invalid --format '$fv' (expected json or text)")
+            if fv != "json" && fv != "text" && fv != "story" {
+                write_err("invalid --format '$fv' (expected json, text, or story)")
                 return 2u8
             }
             format = fv
@@ -230,7 +230,9 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     let timeline_order = cfg.timeline_order
     let report = run_diff(baselines, inc_parsed, cfg)
-    let out = if format == "text" {
+    let out = if format == "story" {
+        render_story_report(report)
+    } else if format == "text" {
         render_text_report(report, timeline_order)
     } else {
         encode_out(report, compact)

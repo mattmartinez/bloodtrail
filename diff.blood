@@ -52,10 +52,14 @@ pub struct ReceiptGroup {
     pub inc_rate_per_min: f64,
     pub rate_ratio: Option<f64>,
     pub baseline_agreement: str,
+    pub event_ts: str,
+    pub event_line: u64,
     pub first_seen_ts: str,
     pub last_seen_ts: str,
     pub first_seen_line: u64,
     pub last_seen_line: u64,
+    pub time_bins: Vec<u64>,
+    pub still_active_at_end: bool,
     pub affected_pods: Vec<str>,
     pub sample_trace_ids: Vec<str>,
     pub sample_lines: Vec<LineRef>,
@@ -70,6 +74,10 @@ pub struct DiffSummary {
     pub surged_groups: u64,
     pub quiet_groups: u64,
     pub stable_groups: u64,
+    pub bin_count: u64,
+    pub bin_secs: f64,
+    pub incident_start_ts: str,
+    pub incident_end_ts: str,
     pub high_ranked_ids: Vec<str>,
 }
 
@@ -79,6 +87,7 @@ pub struct DiffReport {
     pub files: Vec<FileStats>,
     pub summary: DiffSummary,
     pub service_volumes: Vec<ServiceVolume>,
+    pub mismatches: Vec<str>,
     pub groups: Vec<ReceiptGroup>,
 }
 
@@ -104,10 +113,16 @@ priv struct GroupAccum {
     pub last_ts_str: str,
     pub first_line: u64,
     pub last_line: u64,
+    pub hit_ts_ns: Vec<i64>,
     pub pods: Vec<str>,
     pub traces: Vec<str>,
     pub inc_samples: Vec<LineRef>,
     pub base_samples: Vec<LineRef>,
+}
+
+priv struct ScoredCandidate {
+    pub cid: u64,
+    pub group: ReceiptGroup,
 }
 
 // Blood std exposes no natural log function; use 4-term atanh series after range reduction.
@@ -147,6 +162,10 @@ priv fn severity_weight(level: str) -> f64 {
     if level == "warn" { return 1.6f64 }
     if level == "debug" { return 0.5f64 }
     1.0f64
+}
+
+priv fn is_error_level(level: str) -> bool {
+    level == "error" || level == "fatal"
 }
 
 priv fn effective_window_secs(f: ParsedLogFile, override_secs: f64) -> f64 {
@@ -222,18 +241,61 @@ priv fn cmp_receipts(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
     Ordering.Equal
 }
 
-priv fn cmp_receipts_time(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
-    if !a.first_seen_ts.is_empty() && !b.first_seen_ts.is_empty() {
-        if a.first_seen_ts < b.first_seen_ts { return Ordering.Less }
-        if a.first_seen_ts > b.first_seen_ts { return Ordering.Greater }
+priv fn cmp_candidates(a: ScoredCandidate, b: ScoredCandidate) -> Ordering {
+    cmp_receipts(a.group, b.group)
+}
+
+pub fn cmp_receipts_time(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
+    let a_empty = a.event_ts.is_empty()
+    let b_empty = b.event_ts.is_empty()
+    if a_empty != b_empty {
+        return if a_empty { Ordering.Greater } else { Ordering.Less }
     }
-    if a.first_seen_line < b.first_seen_line { return Ordering.Less }
-    if a.first_seen_line > b.first_seen_line { return Ordering.Greater }
+    if !a_empty && !b_empty {
+        if a.event_ts < b.event_ts { return Ordering.Less }
+        if a.event_ts > b.event_ts { return Ordering.Greater }
+    }
+    if a.event_line < b.event_line { return Ordering.Less }
+    if a.event_line > b.event_line { return Ordering.Greater }
     cmp_receipts(a, b)
+}
+
+priv fn compute_time_bins(hits: [i64], win_start: Option<i64>, win_end: Option<i64>, n_bins: u64) -> Vec<u64> {
+    let bins: Vec<u64> = []
+    for _i in 0u64..n_bins {
+        bins.push(0u64)
+    }
+    if hits.is_empty() { return bins }
+    let .Some(t0) = win_start else { return bins }
+    let .Some(t1) = win_end else { return bins }
+    let span = t1 - t0
+    if span <= 0i64 {
+        bins[0u64] = hits.len()
+        return bins
+    }
+    for ts in hits {
+        let off = if ts <= t0 { 0i64 } else if ts >= t1 { span } else { ts - t0 }
+        let idx_f = (off.to_f64() / span.to_f64()) * n_bins.to_f64()
+        let idx = idx_f.to_u64()
+        let clamped = if idx >= n_bins { n_bins - 1u64 } else { idx }
+        bins[clamped] = bins[clamped] + 1u64
+    }
+    bins
+}
+
+priv fn compute_still_active(last_ts: Option<i64>, win_start: Option<i64>, win_end: Option<i64>, n_bins: u64) -> bool {
+    let .Some(lt) = last_ts else { return false }
+    let .Some(t0) = win_start else { return false }
+    let .Some(t1) = win_end else { return false }
+    let span = t1 - t0
+    if span <= 0i64 { return true }
+    let tail_window = (span.to_f64() / n_bins.to_f64()) * 1.5f64
+    (t1 - lt).to_f64() <= tail_window
 }
 
 pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: DiffConfig) -> DiffReport {
     let n_base = baselines.len()
+    let n_bins: u64 = 12u64
 
     let base_secs: Vec<f64> = []
     let files: Vec<FileStats> = []
@@ -244,6 +306,15 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     }
     let inc_secs = effective_window_secs(incident, cfg.incident_secs_override)
     files.push(build_file_stats("incident", incident, inc_secs))
+
+    let inc_start_ts = match incident.min_ts_ns {
+        .Some(ns) => std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+        .None => ""
+    }
+    let inc_end_ts = match incident.max_ts_ns {
+        .Some(ns) => std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+        .None => ""
+    }
 
     let miner = miner_new()
     for i in 0u64..n_base {
@@ -272,6 +343,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             last_ts_str: "",
             first_line: 0u64,
             last_line: 0u64,
+            hit_ts_ns: [],
             pods: [],
             traces: [],
             inc_samples: [],
@@ -323,6 +395,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
                 accums[cid].last_line = rec.line_no
             }
             if rec.ts_ns is .Some(ns) {
+                accums[cid].hit_ts_ns.push(ns)
                 let upd_first = match accums[cid].first_ts_ns {
                     .None => true
                     .Some(cur) => ns < cur
@@ -400,7 +473,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         })
     }
 
-    let raw_groups: Vec<ReceiptGroup> = []
+    let candidates: Vec<ScoredCandidate> = []
     let new_cnt: u64 = 0u64
     let surge_cnt: u64 = 0u64
     let quiet_cnt: u64 = 0u64
@@ -486,68 +559,67 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             a.inc_samples.clone()
         }
 
-        let first_ts = if !a.first_ts_str.is_empty() {
-            a.first_ts_str.clone()
-        } else if !samples.is_empty() {
-            samples[0u64].ts.clone()
-        } else {
-            ""
-        }
-        let last_ts = if !a.last_ts_str.is_empty() {
-            a.last_ts_str.clone()
-        } else {
-            first_ts.clone()
-        }
-        let first_ln = if a.first_line > 0u64 {
-            a.first_line
-        } else if !samples.is_empty() {
-            samples[0u64].line_no
-        } else {
-            0u64
-        }
-        let last_ln = if a.last_line > 0u64 { a.last_line } else { first_ln }
+        let first_ts = a.first_ts_str.clone()
+        let last_ts = a.last_ts_str.clone()
+        let first_ln = a.first_line
+        let last_ln = a.last_line
 
-        raw_groups.push(ReceiptGroup {
-            id: "",
-            bucket: bucket,
-            score: round2(score),
-            service: c.service.clone(),
-            level: c.level.clone(),
-            event: c.event.clone(),
-            error_type: c.error_type.clone(),
-            status_code: c.status_code.clone(),
-            top_frame: c.top_frame.clone(),
-            template: c.template.clone(),
-            base_count: sum_base,
-            inc_count: a.inc_count,
-            base_rate_per_min: round2(base_rate),
-            inc_rate_per_min: round2(inc_rate),
-            rate_ratio: match ratio_opt { .Some(v) => .Some(round2(v)), .None => .None },
-            baseline_agreement: agreement,
-            first_seen_ts: first_ts,
-            last_seen_ts: last_ts,
-            first_seen_line: first_ln,
-            last_seen_line: last_ln,
-            affected_pods: a.pods.clone(),
-            sample_trace_ids: a.traces.clone(),
-            sample_lines: samples,
-            silence_caveat: silence_caveat,
+        let ev_ts = if bucket == "quiet" { last_ts.clone() } else { first_ts.clone() }
+        let ev_ln = if bucket == "quiet" { last_ln } else { first_ln }
+
+        let bins = compute_time_bins(a.hit_ts_ns.view_of(), incident.min_ts_ns, incident.max_ts_ns, n_bins)
+        let active_end = compute_still_active(a.last_ts_ns, incident.min_ts_ns, incident.max_ts_ns, n_bins)
+
+        candidates.push(ScoredCandidate {
+            cid: cid,
+            group: ReceiptGroup {
+                id: "",
+                bucket: bucket,
+                score: round2(score),
+                service: c.service.clone(),
+                level: c.level.clone(),
+                event: c.event.clone(),
+                error_type: c.error_type.clone(),
+                status_code: c.status_code.clone(),
+                top_frame: c.top_frame.clone(),
+                template: c.template.clone(),
+                base_count: sum_base,
+                inc_count: a.inc_count,
+                base_rate_per_min: round2(base_rate),
+                inc_rate_per_min: round2(inc_rate),
+                rate_ratio: match ratio_opt { .Some(v) => .Some(round2(v)), .None => .None },
+                baseline_agreement: agreement,
+                event_ts: ev_ts,
+                event_line: ev_ln,
+                first_seen_ts: first_ts,
+                last_seen_ts: last_ts,
+                first_seen_line: first_ln,
+                last_seen_line: last_ln,
+                time_bins: bins,
+                still_active_at_end: active_end,
+                affected_pods: a.pods.clone(),
+                sample_trace_ids: a.traces.clone(),
+                sample_lines: samples,
+                silence_caveat: silence_caveat,
+            },
         })
     }
 
-    raw_groups.sort_by({ a, b => cmp_receipts(a, b) })
+    candidates.sort_by({ a, b => cmp_candidates(a, b) })
 
     let out_groups: Vec<ReceiptGroup> = []
+    let out_cids: Vec<u64> = []
     let n_idx: u64 = 0u64
     let s_idx: u64 = 0u64
     let q_idx: u64 = 0u64
     let b_idx: u64 = 0u64
     let high_ids: Vec<str> = []
 
-    for g in raw_groups {
+    for cand in candidates {
         if out_groups.len() >= cfg.top {
             break
         }
+        let g = cand.group
         let rid = if g.bucket == "new" {
             n_idx += 1u64
             "N$n_idx"
@@ -567,6 +639,70 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let item = g.clone()
         item.id = rid
         out_groups.push(move item)
+        out_cids.push(cand.cid)
+    }
+
+    let mismatches: Vec<str> = []
+
+    let loudest_err_pos: Option<u64> = .None
+    for i in 0u64..out_groups.len() {
+        let g = out_groups[i]
+        if g.bucket != "stable" && g.bucket != "quiet" && is_error_level(g.level) {
+            let better = match loudest_err_pos {
+                .None => true
+                .Some(p) => g.inc_count > out_groups[p].inc_count
+            }
+            if better {
+                loudest_err_pos = .Some(i)
+            }
+        }
+    }
+
+    if loudest_err_pos is .Some(lp) {
+        let lg = out_groups[lp]
+        let l_cid = out_cids[lp]
+        let other_err_pos: Option<u64> = .None
+        for i in 0u64..out_groups.len() {
+            let g = out_groups[i]
+            if i != lp && g.bucket != "stable" && g.bucket != "quiet" && is_error_level(g.level) && g.service != lg.service {
+                let g_cid = out_cids[i]
+                if accums[g_cid].first_ts_ns is .Some(g_ts) {
+                    let better = match other_err_pos {
+                        .None => true
+                        .Some(op) => match accums[out_cids[op]].first_ts_ns {
+                            .None => true
+                            .Some(cur_ts) => g_ts < cur_ts
+                        }
+                    }
+                    if better {
+                        other_err_pos = .Some(i)
+                    }
+                }
+            }
+        }
+        if other_err_pos is .Some(op) {
+            let og = out_groups[op]
+            let o_cid = out_cids[op]
+            if accums[o_cid].first_ts_ns is .Some(o_first) {
+                let pre_count: u64 = 0u64
+                for ts in accums[l_cid].hit_ts_ns {
+                    if ts < o_first {
+                        pre_count += 1u64
+                    }
+                }
+                if pre_count > 0u64 {
+                    mismatches.push("$pre_count ${lg.service} errors came before the first ${og.service} error")
+                }
+            }
+        }
+    }
+
+    let noted_cav_svcs: Set<str> = Set.new()
+    for g in out_groups {
+        if g.bucket == "quiet" && !g.silence_caveat.is_empty() && !noted_cav_svcs.contains(g.service) {
+            noted_cav_svcs.insert(g.service.clone())
+            mismatches.push("${g.service} dropped to zero logs across all templates (${g.silence_caveat})")
+        }
     }
 
     if cfg.timeline_order {
@@ -574,7 +710,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     }
 
     DiffReport {
-        schema_version: "bloodtrail/v0.1",
+        schema_version: "bloodtrail/v0.2",
         files: files,
         summary: DiffSummary {
             baseline_count: n_base,
@@ -583,9 +719,14 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             surged_groups: surge_cnt,
             quiet_groups: quiet_cnt,
             stable_groups: stable_cnt,
+            bin_count: n_bins,
+            bin_secs: round2(inc_secs / n_bins.to_f64()),
+            incident_start_ts: inc_start_ts,
+            incident_end_ts: inc_end_ts,
             high_ranked_ids: high_ids,
         },
         service_volumes: service_volumes,
+        mismatches: mismatches,
         groups: out_groups,
     }
 }

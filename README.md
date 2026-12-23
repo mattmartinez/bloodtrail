@@ -1,19 +1,26 @@
 # bloodtrail
 
-`bloodtrail` compares healthy baseline log files against an incident log file on your machine. It folds log lines into templates across all input windows, reports groups that are new, surged, or quiet with exact line numbers, and checks structured incident claims against those receipts.
+Give `bloodtrail` a healthy baseline log file and an incident log file on your machine. It shows what changed with line numbers, prints a short terminal evidence card for a human check, and lists what an AI explanation left out. It runs offline.
 
-`bloodtrail` is written in [Blood](https://github.com/anomalyco/blood) 0.0.20 and uses the standard library only. It reads local files and makes no network calls, so it never touches Blood's unaudited TLS or cryptography packages.
+`bloodtrail` is written in [Blood](https://github.com/anomalyco/blood) 0.0.20 and uses the standard library only. `main` provides `SystemEnv`, `SystemFs`, and `SystemStdio` with no network capability, so it never calls Blood's unaudited TLS or cryptography packages.
+
+## Two outputs from one set of receipts
+
+`bloodtrail` renders one set of receipts in two ways so the agent and the operator check the same evidence.
+
+- `--format json` prints machine-readable receipts, 12-bin incident time counts, service volume deltas, mismatch notes, and 1-indexed line pointers for scripts and coding agents.
+- `--format story` prints a terminal card with `CHANGED FIRST`, `LOUDEST`, at most seven folded timeline beats, `DOESN'T LINE UP`, `NOT SHOWN`, and `NOT CHECKED`. Paste it above an AI explanation so a human can spot a wrong diagnosis without opening Grafana.
+- `--format text` prints the full receipt table in score order or chronological order with `--timeline`.
 
 ## What `bloodtrail` does
 
-Running `bloodtrail` on exported log files produces a JSON receipt report.
+Running `bloodtrail` on exported log files produces receipts across three anomaly buckets.
 
 - It parses Loki JSONL, including JSON strings wrapped in `line`, structured OpenTelemetry JSONL, `journalctl -o json`, and plain text logs. Stack-trace continuation lines attach to the preceding record.
-- It groups records by `service`, `level`, `event`, `error_type`, `status_code`, and top application stack frame first. A two-pass Drain clusterer then folds remaining message text jointly across baseline and incident files so both windows map to identical templates.
-- It compares rates per minute across one or more `--baseline` files and records baseline agreement in `baseline_agreement`.
-- It sets `silence_caveat` to `service_zero_logs_check_collector_or_replicas` when a service drops to zero lines across every template. That flag separates collector drops and scale-downs from application stalls.
-- It records 1-indexed line numbers, timestamps, pods, trace IDs, and raw excerpts in each receipt, such as `N1`, `S1`, and `Q1`. You can jump from any receipt straight to the raw line with `jq` or `rg`.
-- It validates structured claim files with `bloodtrail check`. The checker verifies receipt IDs and claimed values, renders a chronological timeline from receipts, and lists high-ranked anomalies that the claims omit. Status is `citations_checked` or `citations_failed`, never "verified", because accurate citations do not prove root cause.
+- It groups records by `service`, `level`, `event`, `error_type`, `status_code`, and top application stack frame first. A two-pass Drain clusterer folds remaining message text jointly across baseline and incident files so both windows map to identical templates.
+- It compares per-minute rates across one or more `--baseline` files and records baseline agreement in `baseline_agreement`.
+- It records quiet groups at the incident timestamp when they stopped, or marks them absent when they have zero incident hits. It sets `silence_caveat` to `service_zero_logs_check_collector_or_replicas` when a service drops to zero lines across every template.
+- It checks structured claim files with `bloodtrail check`. The checker validates receipt IDs and `claimed_metrics`, renders a chronological timeline from receipts, and lists high-ranked anomalies that the claims omit. Status is `citations_checked` or `citations_failed`, never "verified", and prose wording is not checked.
 
 ## Build and test
 
@@ -23,15 +30,22 @@ Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases) and Clang 16
 export PATH="$HOME/.blood/bin:$PATH"
 blood check --all-errors
 blood test
-blood lint
+blood --json lint | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d['count'] == 0 else 1)"
 blood build --release -o ./bloodtrail
 ```
 
-The release build produces a single Linux `x86_64` binary of 667 KB with no external runtime dependencies.
-
 ## Diff baseline and incident logs
 
-Pass at least one baseline file and one incident file to print receipts to stdout.
+Print the terminal story card for a human check.
+
+```sh
+./bloodtrail \
+	--format story \
+	--baseline pre_deploy.ndjson \
+	--incident outage.ndjson
+```
+
+Print JSON receipts for a coding agent or script.
 
 ```sh
 ./bloodtrail \
@@ -49,6 +63,8 @@ Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitign
 |---|---|---|
 | `-b`, `--baseline <FILE>` | required | Baseline log file. Repeat this flag to compare against multiple baselines. |
 | `-i`, `--incident <FILE>` | required | Incident log file. |
+| `-f`, `--format <json\|text\|story>` | `json` | Output format. |
+| `--timeline` | off | Sort output groups chronologically by event time. |
 | `--top <N>` | `40` | Maximum number of receipt groups to output. |
 | `--min-new <N>` | `1` | Minimum incident lines required for the `new` bucket. |
 | `--min-surge <N>` | `3` | Minimum incident lines required for the `surged` bucket. |
@@ -57,8 +73,6 @@ Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitign
 | `--baseline-secs <F>` | auto | Override the baseline window duration in seconds. |
 | `--incident-secs <F>` | auto | Override the incident window duration in seconds. |
 | `--include-stable` | off | Include non-anomalous groups in the JSON output. |
-| `-f`, `--format <json\|text>` | `json` | Output format. Use `json` for scripts and agents, or `text` for terminal tables. |
-| `--timeline` | off | Sort output groups chronologically by first-seen timestamp. |
 | `--compact` | off | Output single-line JSON instead of formatted JSON. |
 
 ## Check structured claims against receipts
@@ -90,7 +104,29 @@ Write `claims.json` in this format.
 }
 ```
 
-The command exits `0` when status is `citations_checked` and exits `1` when status is `citations_failed`.
+The command exits `0` when status is `citations_checked` and exits `1` when status is `citations_failed`. The checker validates receipt IDs, claimed metrics, and unmentioned high-ranked anomalies. It does not judge whether free-text prose is true.
+
+## How `bloodtrail` compares to other tools
+
+Baseline log diffing is not new. `bloodtrail` combines shared templates across both files, per-minute rate changes, raw line receipts, and an omission check on AI claims in one offline binary.
+
+| Tool | What it does well | Where it differs |
+|---|---|---|
+| [LogJuicer](https://github.com/logjuicer/logjuicer) | Local baseline diff with JSON and HTML reports | Finds unusual lines by similarity without rate-change surges or a claim omission check |
+| [gool](https://pypi.org/project/gool/) | Local Drain3 clustering with `--baseline` | Clusters each file separately, which can report the same template as both missing and added, and does not detect surges |
+| [CloudWatch compare](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_AnalyzeLogData_Compare.html) | Compares log patterns against an earlier period | Hosted in AWS only and requires equal-length periods |
+| [Sumo LogCompare](https://www.sumologic.com/help/docs/search/behavior-insights/logcompare/) | Ranks new, gone, and changed signatures | Hosted only |
+| [Loki Patterns and Logs Drilldown](https://grafana.com/docs/grafana/v13.4/visualizations/simplified-exploration/logs/patterns.md) | Live pattern counts inside Grafana | Covers the last three hours with no baseline diff |
+| [lnav](https://github.com/tstack/lnav) | Interactive local log timeline and SQL queries | Does not compute an automated baseline diff |
+| [HolmesGPT](https://github.com/HolmesGPT/holmesgpt) and [OpenSRE](https://github.com/Tracer-Cloud/opensre) | Live multi-source investigation agents | Agents that can call `bloodtrail` rather than offline diff tools |
+
+If your logs already live in CloudWatch or Sumo Logic, start with their built-in compare views.
+
+## Why Blood
+
+I wrote `bloodtrail` in Blood because I wanted to build a real tool in Blood. Go and Rust are safer choices for a tool other teams depend on.
+
+Blood gave me a small native binary, derived JSON codecs, capability-checked I/O, and built-in `MemFs` and property tests. The tradeoff is a pre-alpha language with breaking changes, known ownership-checker gaps, and a small contributor pool. Running strictly offline on local files keeps that risk small.
 
 ## Test with public Kubernetes logs
 
@@ -102,9 +138,9 @@ python3 bench/fetch_public_cncf.py --dataset re3-ob --run
 
 Pass `--dataset multi-source` for the 12 MB archive with 171,322 Online Boutique lines, or pass `--dataset re3-ob` for the 182 MB archive with 30 Online Boutique code-fault runs at about 70,000 lines per run. On Linux `x86_64` on a Ryzen 7 5800X3D, `bloodtrail` processed 10 distinct `RE3-OB` runs totaling 695,283 lines in 5.4 seconds, at about 128,700 lines per second.
 
-## Three-arm agent benchmark
+## Synthetic benchmark notes
 
-We tested whether `bloodtrail` helps a coding agent investigate logs across 9 synthetic multi-service incidents totaling 99,618 lines. Two incidents hid decisive fields outside the `bloodtrail` summary, placing `client_version` past the excerpt cutoff and `tax_rate` inside stable HTTP 200 logs.
+The repository includes 9 synthetic incidents totaling 99,618 lines under `bench/`. Two incidents hide decisive fields outside the summary, placing `client_version` past the excerpt cutoff and `tax_rate` inside stable HTTP 200 logs.
 
 Regenerate the synthetic corpus and rerun the 27 benchmark trials in `codex exec` with low reasoning using these commands.
 
@@ -113,15 +149,7 @@ python3 bench/generate_corpus.py
 python3 bench/run_bench.py
 ```
 
-`bloodtrail` processed all 99,618 synthetic lines in 636.5 ms, at about 156,500 lines per second, and compressed each 2 MB log pair into 3.5 KB to 15.6 KB of JSON receipts.
-
-| Arm | Inputs | Audited full pass | Average wall time | Average commands | Average input tokens | Average output tokens |
-|---|---|---|---|---|---|---|
-| Arm A | Raw logs and shell tools only | 9 of 9 | 24.6 s | 3.6 | 59,724 | 781 |
-| Arm B | Raw logs and `bloodtrail` | 9 of 9 | 20.6 s | 2.6 | 49,484 | 694 |
-| Arm C | `receipts.json` only, without raw files | 7 of 9 | 17.2 s | 2.4 | 45,730 | 545 |
-
-Arm C failed both raw-field traps because it could not inspect the full lines. Arm B matched Arm A on accuracy while cutting average wall time by 16 percent, shell commands by 28 percent, and input tokens by 17 percent. Use `bloodtrail` as a fast index beside raw logs rather than as a replacement for raw logs.
+In a single-replicate run per case on those synthetic logs, Arm A with raw shell tools and Arm B with raw logs plus `bloodtrail` both passed 9 of 9 incidents. Arm C with `receipts.json` alone passed 7 of 9 and missed both raw-field traps. Arm B averaged 20.6 s and 2.6 commands against 24.6 s and 3.6 commands for Arm A. Treat that run as a sanity check showing that `bloodtrail` must sit beside raw logs rather than replace them.
 
 ## License
 

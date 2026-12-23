@@ -280,3 +280,79 @@ test "infers error severity from blank-level messages and masks uppercase produc
     assert txt.contains("sort=timeline")
     assert txt.contains("new")
 }
+
+test "quiet groups use stop time and never copy baseline timestamp into incident timeline" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"worker","level":"info","msg":"batch committed id=1"}
+{"ts":"2026-12-23T13:01:00Z","service":"worker","level":"info","msg":"batch committed id=2"}
+{"ts":"2026-12-23T13:02:00Z","service":"worker","level":"info","msg":"batch committed id=3"}
+{"ts":"2026-12-23T13:03:00Z","service":"worker","level":"info","msg":"batch committed id=4"}
+{"ts":"2026-12-23T13:04:00Z","service":"worker","level":"info","msg":"batch committed id=5"}
+{"ts":"2026-12-23T13:05:00Z","service":"worker","level":"info","msg":"batch committed id=6"}
+{"ts":"2026-12-23T13:00:02Z","service":"ghost","level":"info","msg":"sync item=1"}
+{"ts":"2026-12-23T13:01:02Z","service":"ghost","level":"info","msg":"sync item=2"}
+{"ts":"2026-12-23T13:02:02Z","service":"ghost","level":"info","msg":"sync item=3"}
+{"ts":"2026-12-23T13:03:02Z","service":"ghost","level":"info","msg":"sync item=4"}
+{"ts":"2026-12-23T13:04:02Z","service":"ghost","level":"info","msg":"sync item=5"}
+{"ts":"2026-12-23T13:05:02Z","service":"ghost","level":"info","msg":"sync item=6"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"worker","level":"info","msg":"batch committed id=10"}
+{"ts":"2026-12-23T14:01:30Z","service":"worker","level":"info","msg":"batch committed id=11"}
+{"ts":"2026-12-23T14:05:00Z","service":"worker","level":"info","msg":"liveness ok"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig { timeline_order: true, min_quiet_base: 5u64, quiet_drop_ratio: 0.5f64 },
+    )
+    let saw_worker = false
+    let saw_ghost = false
+    for g in rep.groups {
+        if g.service == "worker" && g.bucket == "quiet" {
+            assert g.event_ts == "2026-12-23T14:01:30Z"
+            assert g.event_line == 2u64
+            saw_worker = true
+        }
+        if g.service == "ghost" && g.bucket == "quiet" {
+            assert g.event_ts == ""
+            assert g.event_line == 0u64
+            assert g.first_seen_ts == ""
+            assert g.first_seen_line == 0u64
+            saw_ghost = true
+        }
+    }
+    assert saw_worker
+    assert saw_ghost
+}
+
+test "story card folds bursts, reports pre-error mismatch, and omits forbidden wording" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"frontend","level":"info","msg":"ok"}
+{"ts":"2026-12-23T13:05:00Z","service":"adservice","level":"info","msg":"ok"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"adservice","level":"info","msg":"shutting down server"}
+{"ts":"2026-12-23T14:00:03Z","service":"adservice","level":"info","msg":"server listening on 9555"}
+{"ts":"2026-12-23T14:00:04Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:00:05Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:00:10Z","service":"adservice","level":"error","msg":"SEVERE: Exception while executing runnable"}
+{"ts":"2026-12-23T14:00:10Z","service":"adservice","level":"error","msg":"java.lang.NullPointerException: null"}
+{"ts":"2026-12-23T14:00:11Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:00:11Z","service":"adservice","level":"error","msg":"SEVERE: Exception while executing runnable"}
+{"ts":"2026-12-23T14:00:11Z","service":"adservice","level":"error","msg":"java.lang.NullPointerException: null"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig {},
+    )
+    let card = render_story_report(rep)
+    let low = std.text.ascii_lower_str(card)
+    assert card.contains("CHANGED FIRST")
+    assert card.contains("LOUDEST")
+    assert card.contains("DOESN'T LINE UP  2 frontend errors came before the first adservice error")
+    assert card.contains("NOT CHECKED      deploys, metrics, traces")
+    assert !low.contains("verified")
+    assert !low.contains("root cause")
+}
