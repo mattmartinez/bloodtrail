@@ -86,9 +86,8 @@ priv fn is_ipv4_token(s: str) -> bool {
     true
 }
 
-priv fn is_duration_token(s: str) -> bool {
+priv fn is_number_with_suffix(s: str, suffixes: [str]) -> bool {
     let low = std.text.ascii_lower_str(s)
-    let suffixes = ["ms", "us", "ns", "µs", "s", "m", "h"]
     for suf in suffixes {
         if low.ends_with(suf) && low.len() > suf.len() {
             let cut = low.len() - suf.len()
@@ -100,18 +99,12 @@ priv fn is_duration_token(s: str) -> bool {
     false
 }
 
+priv fn is_duration_token(s: str) -> bool {
+    is_number_with_suffix(s, ["ms", "us", "ns", "µs", "s", "m", "h"])
+}
+
 priv fn is_size_token(s: str) -> bool {
-    let low = std.text.ascii_lower_str(s)
-    let suffixes = ["kib", "mib", "gib", "tib", "kb", "mb", "gb", "tb", "b"]
-    for suf in suffixes {
-        if low.ends_with(suf) && low.len() > suf.len() {
-            let cut = low.len() - suf.len()
-            if is_number_token(low[0..cut]) {
-                return true
-            }
-        }
-    }
-    false
+    is_number_with_suffix(s, ["kib", "mib", "gib", "tib", "kb", "mb", "gb", "tb", "b"])
 }
 
 priv fn has_digit(s: str) -> bool {

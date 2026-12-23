@@ -8,17 +8,17 @@ Give `bloodtrail` a healthy baseline log file and an incident log file on your m
 
 `bloodtrail` renders one set of receipts in two ways so the agent and the operator check the same evidence.
 
-- `--format json` prints machine-readable receipts, 12-bin incident time counts, exact `last_seen_before_end_secs` offsets, service volume deltas, mismatch notes, `omitted_by_top` counts, and 1-indexed line pointers for scripts and coding agents.
-- `--format story` prints a pasteable evidence card with `INCIDENT`, `CHANGED FIRST`, `LOUDEST`, at most seven timeline beats with one lead receipt per row and explicit related IDs, the exact time of the last error before log end, `DOESN'T LINE UP`, `NOT SHOWN`, and `NOT CHECKED`. Paste it above an AI explanation so a human can spot a wrong diagnosis without opening Grafana.
+- `--format json` prints machine-readable receipts, per-baseline `base_counts`, 12-bin incident time counts, exact `last_seen_before_end_secs` offsets, service volume deltas, mismatch notes, `omitted_by_top` counts, and 1-indexed line pointers for scripts and coding agents.
+- `--format story` prints a pasteable evidence card with `INCIDENT`, `CHANGED FIRST`, `LOUDEST`, at most seven timeline beats with one lead receipt per row and explicit related IDs, the exact time of the last error before log end, `DOESN'T LINE UP`, `BASELINES DISAGREE`, `NOT SHOWN`, and `NOT CHECKED`. Paste it above an AI explanation so a human can spot a wrong diagnosis without opening Grafana.
 - `--format text` prints the full receipt table in score order or chronological order with `--timeline`.
 
 ## What `bloodtrail` does
 
-Running `bloodtrail` on exported log files produces receipts across three anomaly buckets.
+Running `bloodtrail` on exported log files produces receipts across `new`, `surged`, `quiet`, and `mixed` buckets.
 
 - It parses Loki JSONL, including JSON strings wrapped in `line`, structured OpenTelemetry JSONL, `journalctl -o json`, and plain text logs. Stack-trace continuation lines attach to the preceding record.
 - It groups records by `service`, `level`, `event`, `error_type`, `status_code`, and top application stack frame first. A two-pass Drain clusterer folds remaining message text jointly across baseline and incident files so both windows map to identical templates.
-- It compares per-minute rates across one or more `--baseline` files and records baseline agreement in `baseline_agreement`.
+- It compares the incident against each `--baseline` file separately instead of pooling counts. Patterns that agree across every baseline go into `new`, `surged`, or `quiet`, and patterns where baselines disagree go into `mixed` and appear in the `BASELINES DISAGREE` footer.
 - It pairs `first_seen_line` and `last_seen_line` with the exact records that hold `first_seen_ts` and `last_seen_ts`, so newest-first log exports keep accurate line pointers.
 - It records quiet groups at the incident timestamp when they were last seen, or marks them absent when they have zero incident hits. It sets `silence_caveat` to `service_zero_logs_check_collector_or_replicas` when a service drops to zero lines across every template.
 - It preserves the earliest timestamped anomaly even when `--top` truncates the candidate list, and records the dropped count in `omitted_by_top`.

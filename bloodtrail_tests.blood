@@ -702,3 +702,90 @@ test "wasm bridge runs cli against virtual files with byte-identical output" {
     assert resp.stdout.contains("CHANGED FIRST  api: boom")
     assert resp.stderr.is_empty()
 }
+
+priv fn make_repeated_ndjson(ts: str, svc: str, lvl: str, msg: str, n: u64) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    for _i in 0u64..n {
+        buf.push_str("{\"ts\":\"$ts\",\"service\":\"$svc\",\"level\":\"$lvl\",\"msg\":\"$msg\"}\n")
+    }
+    buf.to_str()?
+}
+
+test "multi-baseline compares per baseline, separates mixed into footer, and shows 2x window header" {
+    let b0_buf = std.bytes.Bytes.new()
+    b0_buf.push_str(make_repeated_ndjson("2026-12-23T13:00:00Z", "svc", "info", "health ok", 10u64)?)
+    b0_buf.push_str(make_repeated_ndjson("2026-12-23T13:01:00Z", "svc", "info", "low rate drop", 3u64)?)
+    b0_buf.push_str(make_repeated_ndjson("2026-12-23T13:02:00Z", "svc", "error", "gamma timeout exceeded", 1u64)?)
+    b0_buf.push_str(make_repeated_ndjson("2026-12-23T13:03:00Z", "svc", "error", "delta connection refused", 50u64)?)
+
+    let b1_buf = std.bytes.Bytes.new()
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:00:00Z", "svc", "info", "health ok", 10u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:01:00Z", "svc", "info", "yesterday restart", 23u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:02:00Z", "svc", "info", "slow burn missing", 500u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:03:00Z", "svc", "info", "low rate drop", 3u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:04:00Z", "svc", "error", "alpha pool exhausted", 1000u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:05:00Z", "svc", "error", "beta disk full", 100u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:06:00Z", "svc", "error", "gamma timeout exceeded", 500u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:07:00Z", "svc", "error", "delta connection refused", 50u64)?)
+    b1_buf.push_str(make_repeated_ndjson("2026-12-22T14:08:00Z", "svc", "error", "epsilon cert expired", 1u64)?)
+
+    let inc_buf = std.bytes.Bytes.new()
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:00:00Z", "svc", "info", "health ok", 10u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:01:00Z", "svc", "error", "alpha pool exhausted", 100u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:02:00Z", "svc", "error", "beta disk full", 100u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:03:00Z", "svc", "error", "gamma timeout exceeded", 100u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:04:00Z", "svc", "error", "delta connection refused", 200u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:05:00Z", "svc", "error", "epsilon cert expired", 100u64)?)
+
+    let cfg = DiffConfig { baseline_secs_override: 1800.0f64, incident_secs_override: 1800.0f64 }
+    let rep = run_diff(
+        [
+            parse_ndjson_content("b0.ndjson", b0_buf.to_str()?),
+            parse_ndjson_content("b1.ndjson", b1_buf.to_str()?),
+        ],
+        parse_ndjson_content("inc.ndjson", inc_buf.to_str()?),
+        cfg,
+    )
+
+    let by_tmpl: Map<str, ReceiptGroup> = Map.new()
+    for g in rep.groups {
+        by_tmpl.insert(g.template.clone(), g.clone())
+    }
+    let .Some(g_restart) = by_tmpl.get_cloned("yesterday restart") else { assert false; return }
+    assert g_restart.bucket == "mixed"
+    let .Some(g_slow) = by_tmpl.get_cloned("slow burn missing") else { assert false; return }
+    assert g_slow.bucket == "mixed"
+    let .Some(g_low) = by_tmpl.get_cloned("low rate drop") else { assert false; return }
+    assert g_low.bucket == "quiet"
+    assert g_low.baseline_agreement == "2/2"
+    let .Some(g_burst) = by_tmpl.get_cloned("alpha pool exhausted") else { assert false; return }
+    assert g_burst.bucket == "mixed"
+    let .Some(g_same) = by_tmpl.get_cloned("beta disk full") else { assert false; return }
+    assert g_same.bucket == "mixed"
+    let .Some(g_up) = by_tmpl.get_cloned("gamma timeout exceeded") else { assert false; return }
+    assert g_up.bucket == "mixed"
+    let .Some(g_surge) = by_tmpl.get_cloned("delta connection refused") else { assert false; return }
+    assert g_surge.bucket == "surged"
+    assert g_surge.base_counts == [50u64, 50u64]
+    let .Some(g_z1) = by_tmpl.get_cloned("epsilon cert expired") else { assert false; return }
+    assert g_z1.bucket == "surged"
+    assert g_z1.baseline_agreement == "2/2"
+
+    let card = render_story_report(rep, false)
+    assert card.contains("(30m00s, base 2x30m00s)")
+    assert card.contains("50,50->200")
+    assert card.contains("BASELINES DISAGREE")
+
+    let b0_only = parse_ndjson_content("b0.ndjson", make_repeated_ndjson("2026-12-23T13:00:00Z", "datafaucet", "info", "ok", 10u64)?)
+    let b1_yday_buf = std.bytes.Bytes.new()
+    b1_yday_buf.push_str(make_repeated_ndjson("2026-12-22T14:00:00Z", "datafaucet", "info", "ok", 10u64)?)
+    b1_yday_buf.push_str(make_repeated_ndjson("2026-12-22T14:01:00Z", "datafaucet", "info", "GET /health", 23u64)?)
+    let b1_yday = parse_ndjson_content("b1.ndjson", b1_yday_buf.to_str()?)
+    let inc_ok = parse_ndjson_content("inc.ndjson", make_repeated_ndjson("2026-12-23T14:00:00Z", "datafaucet", "info", "ok", 10u64)?)
+    let rep_restart = run_diff([b0_only, b1_yday], inc_ok, cfg)
+    let card_restart = render_story_report(rep_restart, false)
+    assert card_restart.contains("CHANGED FIRST  none")
+    assert card_restart.contains("LOUDEST        none")
+    assert card_restart.contains("BASELINES DISAGREE  datafaucet: M1")
+    assert card_restart.contains("(0,23->0)")
+}

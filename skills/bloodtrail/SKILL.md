@@ -23,7 +23,7 @@ When the user names a service without local files, fetch equal-length windows an
 	btfetch <service> --at <alert-time> [--ns <namespace>] [--before-deploy <time>] [--with <neighbor>]
 ```
 
-Ask once for the alert time if the user did not supply one. `btfetch` uses `BLOODTRAIL_GRAFANA_URL` + `BLOODTRAIL_LOKI_UID` + `BLOODTRAIL_GRAFANA_TOKEN` (or `LOKI_ADDR`), counts lines before pulling, passes explicit `--baseline-secs` and `--incident-secs`, and prints the story card plus temp file paths.
+Ask once for the alert time if the user did not supply one. `btfetch` uses `BLOODTRAIL_GRAFANA_URL` + `BLOODTRAIL_LOKI_UID` + `BLOODTRAIL_GRAFANA_TOKEN` (or `LOKI_ADDR`), counts lines before pulling, passes explicit `--baseline-secs` and `--incident-secs`, and prints the story card plus temp file paths. A 30-minute `btfetch` card covers only that window; for broad multi-hour or 24-hour questions, run a separate Loki range query before claiming zero errors over the full period.
 
 ## Local log files
 

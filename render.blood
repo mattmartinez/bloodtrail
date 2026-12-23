@@ -73,7 +73,7 @@ priv fn table_level_color(level: str) -> str {
 
 priv fn table_bucket_color(bucket: str) -> str {
     if bucket == "new" { return "36" }
-    if bucket == "surged" || bucket == "quiet" { return "33" }
+    if bucket == "surged" || bucket == "quiet" || bucket == "mixed" { return "33" }
     if bucket == "stable" { return "2" }
     ""
 }
@@ -329,21 +329,34 @@ priv fn cmp_beats_by_time(a: StoryBeat, b: StoryBeat) -> Ordering {
     }
 }
 
-priv fn fmt_delta_pair(g: ReceiptGroup, windows_differ: bool) -> str {
-    if windows_differ {
-        return "${g.base_rate_per_min}->${g.inc_rate_per_min}/m, ${g.base_count}->${g.inc_count}"
+priv fn fmt_base_counts(g: ReceiptGroup) -> str {
+    if g.base_counts.len() >= 2u64 {
+        let parts: Vec<str> = []
+        for c in g.base_counts {
+            parts.push("$c")
+        }
+        return std.text.join(parts, ",")
     }
-    "${g.base_count}->${g.inc_count}"
+    "${g.base_count}"
+}
+
+priv fn fmt_delta_pair(g: ReceiptGroup, windows_differ: bool) -> str {
+    let base_s = fmt_base_counts(g)
+    if windows_differ {
+        return "${g.base_rate_per_min}->${g.inc_rate_per_min}/m, $base_s->${g.inc_count}"
+    }
+    "$base_s->${g.inc_count}"
 }
 
 priv fn format_beat_desc(b: StoryBeat, windows_differ: bool, max_len: u64) -> str {
     let g = b.lead
     if g.bucket == "quiet" {
+        let base_s = fmt_base_counts(g)
         let prefix = if g.inc_count == 0u64 {
             if windows_differ {
-                "absent (was ${g.base_rate_per_min}/m, ${g.base_count}): "
+                "absent (was ${g.base_rate_per_min}/m, $base_s): "
             } else {
-                "absent (was ${g.base_count}): "
+                "absent (was $base_s): "
             }
         } else {
             "last seen (${fmt_delta_pair(g, windows_differ)}): "
@@ -368,20 +381,47 @@ priv fn format_beat_desc(b: StoryBeat, windows_differ: bool, max_len: u64) -> st
 priv fn format_incident_header(rep: DiffReport, color: bool) -> (str, bool) {
     let inc_path = "-"
     let inc_secs: f64 = 0.0f64
-    let base_secs: f64 = 0.0f64
+    let base_windows: Vec<f64> = []
     for f in rep.files {
         if f.role == "incident" {
             inc_path = f.path.clone()
             inc_secs = f.window_secs
         } else {
-            base_secs = base_secs + f.window_secs
+            base_windows.push(f.window_secs)
         }
     }
-    let windows_differ = base_secs > 0.0f64 && inc_secs > 0.0f64 &&
-        (base_secs > inc_secs * 1.2f64 || inc_secs > base_secs * 1.2f64)
+    let windows_differ = for bw in base_windows {
+        if bw > 0.0f64 && inc_secs > 0.0f64 && (bw > inc_secs * 1.2f64 || inc_secs > bw * 1.2f64) {
+            break true
+        }
+    } else {
+        false
+    }
     let start_s = short_ts(rep.summary.incident_start_ts)
     let dur_s = fmt_dur_secs((inc_secs + 0.5f64).to_i64())
-    let base_dur_s = fmt_dur_secs((base_secs + 0.5f64).to_i64())
+    let base_dur_s = if base_windows.is_empty() {
+        "0s"
+    } else if base_windows.len() == 1u64 {
+        fmt_dur_secs((base_windows[0u64] + 0.5f64).to_i64())
+    } else {
+        let first_s = (base_windows[0u64] + 0.5f64).to_i64()
+        let all_same = for bw in base_windows {
+            if (bw + 0.5f64).to_i64() != first_s {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_same {
+            "${base_windows.len()}x${fmt_dur_secs(first_s)}"
+        } else {
+            let parts: Vec<str> = []
+            for bw in base_windows {
+                parts.push(fmt_dur_secs((bw + 0.5f64).to_i64()))
+            }
+            std.text.join(parts, "+")
+        }
+    }
     let meta = if start_s == "-" {
         "(window $dur_s, base $base_dur_s)"
     } else {
@@ -391,14 +431,72 @@ priv fn format_incident_header(rep: DiffReport, color: bool) -> (str, bool) {
     (hdr, windows_differ)
 }
 
+priv fn cmp_mixed_groups(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
+    let pa = level_priority(a.level)
+    let pb = level_priority(b.level)
+    if pa > pb { return Ordering.Less }
+    if pa < pb { return Ordering.Greater }
+    if a.score > b.score { return Ordering.Less }
+    if a.score < b.score { return Ordering.Greater }
+    if a.inc_count > b.inc_count { return Ordering.Less }
+    if a.inc_count < b.inc_count { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn push_mixed_footer(mut out: std.bytes.Bytes, mixed: [ReceiptGroup], color: bool) {
+    if mixed.is_empty() { return }
+    let sorted: Vec<ReceiptGroup> = []
+    for g in mixed {
+        sorted.push(g.clone())
+    }
+    sorted.sort_by({ a, b => cmp_mixed_groups(a, b) })
+
+    let svc_order: Vec<str> = []
+    let svc_lead: Vec<ReceiptGroup> = []
+    let svc_extra: Vec<Vec<str>> = []
+    for g in sorted {
+        let found = for i in 0u64..svc_order.len() {
+            if svc_order[i] == g.service {
+                svc_extra[i].push(g.id.clone())
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            svc_order.push(g.service.clone())
+            svc_lead.push(g.clone())
+            svc_extra.push([])
+        }
+    }
+
+    for i in 0u64..svc_lead.len() {
+        let g = svc_lead[i]
+        let extras = svc_extra[i]
+        let counts_s = "${fmt_base_counts(g)}->${g.inc_count}"
+        let desc_s = trunc_smart(g.template, 44u64)
+        let extra_s = if extras.is_empty() {
+            ""
+        } else {
+            " +${extras.len()} related: ${std.text.join(extras, ", ")}"
+        }
+        let detail = "${g.service}: ${g.id} $desc_s ($counts_s)$extra_s"
+        let detail_code = if level_priority(g.level) >= 3u64 { "31" } else { "33" }
+        out.push_str("${paint("BASELINES DISAGREE", "1;33", color)}  ${paint(detail, detail_code, color)}\n")
+    }
+}
+
 pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let out = std.bytes.Bytes.new()
     let (inc_hdr, windows_differ) = format_incident_header(rep, color)
     out.push_str(inc_hdr)
 
     let anomalies: Vec<ReceiptGroup> = []
+    let mixed_groups: Vec<ReceiptGroup> = []
     for g in rep.groups {
-        if g.bucket != "stable" {
+        if g.bucket == "mixed" {
+            mixed_groups.push(g.clone())
+        } else if g.bucket != "stable" {
             anomalies.push(g.clone())
         }
     }
@@ -406,7 +504,12 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     if anomalies.is_empty() {
         out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
         out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
-        out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
+        if mixed_groups.is_empty() {
+            out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
+        } else {
+            out.push_str("No agreed new, surged, or quiet log groups matched across all baselines.\n\n")
+            push_mixed_footer(mut out, mixed_groups.view_of(), color)
+        }
         out.push_str("\n${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
         return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
     }
@@ -625,6 +728,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     for mm in rep.mismatches {
         out.push_str("${paint("DOESN'T LINE UP", "1;33", color)}  ${paint(mm, "33", color)}\n")
     }
+    push_mixed_footer(mut out, mixed_groups.view_of(), color)
     if !not_shown_ids.is_empty() && rep.summary.omitted_by_top > 0u64 {
         let joined = std.text.join(not_shown_ids, ", ")
         out.push_str("${paint("NOT SHOWN        $joined (+${rep.summary.omitted_by_top} cut by --top)", "2", color)}\n")
@@ -664,9 +768,10 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     let surged_s = paint("surged=${s.surged_groups}", "33", color)
     let quiet_s = paint("quiet=${s.quiet_groups}", "33", color)
     let stable_s = paint("stable=${s.stable_groups}", "2", color)
+    let mixed_s = if s.mixed_groups > 0u64 { ", ${paint("mixed=${s.mixed_groups}", "33", color)}" } else { "" }
     out.push_str("$title baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
     let cut_s = if s.omitted_by_top > 0u64 { " | cut_by_top=${s.omitted_by_top}" } else { "" }
-    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s, $stable_s) | sort=$order_label$cut_s\n")
+    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s$mixed_s, $stable_s) | sort=$order_label$cut_s\n")
 
     let wrote_cav = false
     for sv in rep.service_volumes {
@@ -693,7 +798,7 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     for g in rep.groups {
         let ts_col = if g.event_ts.is_empty() { "absent" } else { short_ts(g.event_ts) }
         let line_col = if g.event_line > 0u64 { "${g.event_line}" } else { "-" }
-        let cnt_col = "${g.base_count}->${g.inc_count}"
+        let cnt_col = "${fmt_base_counts(g)}->${g.inc_count}"
         let rat_col = fmt_ratio(g.rate_ratio)
         let tmpl = trunc_smart(g.template, 78u64)
         let id_s = paint(pad_right(g.id, 4u64), "1", color)

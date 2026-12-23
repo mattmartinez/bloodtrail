@@ -14,14 +14,12 @@ pub struct LogRecord {
     pub top_frame: str,
     pub message: str,
     pub raw_excerpt: str,
-    pub is_fallback: bool,
 }
 
 pub struct ParsedLogFile {
     pub path: str,
     pub records: Vec<LogRecord>,
     pub total_lines: u64,
-    pub blank_lines: u64,
     pub continuation_lines: u64,
     pub fallback_lines: u64,
     pub min_ts_ns: Option<i64>,
@@ -410,7 +408,6 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
         top_frame: top_frame,
         message: first_msg.trim(),
         raw_excerpt: truncate_str(trimmed, 240u64),
-        is_fallback: false,
     })
 }
 
@@ -475,14 +472,12 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
         top_frame: extract_top_frame(trimmed),
         message: msg,
         raw_excerpt: truncate_str(trimmed, 240u64),
-        is_fallback: true,
     }
 }
 
 pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
     let records: Vec<LogRecord> = []
     let total_lines: u64 = 0u64
-    let blank_lines: u64 = 0u64
     let continuation_lines: u64 = 0u64
     let fallback_lines: u64 = 0u64
     let min_ts: Option<i64> = .None
@@ -493,7 +488,6 @@ pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
         total_lines += 1u64
         let trimmed = raw.trim()
         if trimmed.is_empty() {
-            blank_lines += 1u64
             continue
         }
         if !trimmed.starts_with("{") && !records.is_empty() && is_continuation_line(raw) {
@@ -531,7 +525,6 @@ pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
         path: path.clone(),
         records: records,
         total_lines: total_lines,
-        blank_lines: blank_lines,
         continuation_lines: continuation_lines,
         fallback_lines: fallback_lines,
         min_ts_ns: min_ts,

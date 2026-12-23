@@ -284,7 +284,10 @@ def run_btfetch(args: argparse.Namespace) -> int:
             new_secs = max(MIN_WINDOW_SECS, inc_secs // 2)
             inc_end = inc_start + dt.timedelta(seconds=new_secs)
             new_dur = dt.timedelta(seconds=new_secs)
-            baselines = [(label, b_end - new_dur, b_end) for (label, _, b_end) in baselines]
+            baselines = [
+                (label, b_start, b_start + new_dur) if label == "yesterday" else (label, b_end - new_dur, b_end)
+                for (label, b_start, b_end) in baselines
+            ]
             inc_secs = new_secs
 
     work = tempfile.mkdtemp(prefix="bloodtrail_")

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2
+
+### Changes
+
+- Compare the incident against each baseline separately instead of pooling baseline counts. Patterns that agree across every baseline go into `new`, `surged`, or `quiet`; patterns where baselines disagree go into a new `mixed` bucket (`M1`, `M2`, ...) shown in the `BASELINES DISAGREE` footer instead of `CHANGED FIRST` or `LOUDEST`.
+- Add per-baseline `base_counts` to JSON receipts (`bloodtrail/v0.4`) and render multi-baseline counts as `50,50->200` with a `base 2x30m00s` header instead of pooled totals.
+- Keep `btfetch`'s `yesterday` baseline anchored to its start time when `--max-lines` shortens windows, and note the 30-minute scope in `skills/bloodtrail/SKILL.md`.
+- Remove unused parser fields (`is_fallback`, `blank_lines`) and deduplicate unit-suffix token matching found by `bandage`.
+
 ## v0.1.1
 
 ### Fixes

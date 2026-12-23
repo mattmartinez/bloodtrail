@@ -203,7 +203,6 @@ class BtFetchTests(unittest.TestCase):
                 "payments",
                 "--at",
                 "2026-12-23T14:05:00Z",
-                "--no-yesterday",
                 "--bloodtrail-bin",
                 bin_path,
             ],
@@ -217,6 +216,9 @@ class BtFetchTests(unittest.TestCase):
             with open(os.path.join(workdir, "meta.json"), encoding="utf-8") as f:
                 meta = json.loads(f.read())
             self.assertEqual(meta["window_secs"], 900)
+            yday = [b for b in meta["baselines"] if b["label"] == "yesterday"][0]
+            self.assertEqual(yday["start"], "2026-12-22T14:00:00Z")
+            self.assertEqual(yday["end"], "2026-12-22T14:15:00Z")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

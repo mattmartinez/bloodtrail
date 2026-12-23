@@ -47,6 +47,7 @@ pub struct ReceiptGroup {
     pub top_frame: str,
     pub template: str,
     pub base_count: u64,
+    pub base_counts: Vec<u64>,
     pub inc_count: u64,
     pub base_rate_per_min: f64,
     pub inc_rate_per_min: f64,
@@ -73,6 +74,7 @@ pub struct DiffSummary {
     pub new_groups: u64,
     pub surged_groups: u64,
     pub quiet_groups: u64,
+    pub mixed_groups: u64,
     pub stable_groups: u64,
     pub omitted_by_top: u64,
     pub bin_count: u64,
@@ -216,20 +218,17 @@ priv fn build_file_stats(role: str, f: ParsedLogFile, win_secs: f64) -> FileStat
     }
 }
 
-priv fn bucket_rank(b: str) -> u64 {
-    if b == "new" { return 0u64 }
-    if b == "surged" { return 1u64 }
-    if b == "quiet" { return 2u64 }
-    3u64
+priv fn bucket_tier(b: str) -> u64 {
+    if b == "new" || b == "surged" || b == "quiet" { return 0u64 }
+    if b == "mixed" { return 1u64 }
+    2u64
 }
 
 priv fn cmp_receipts(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
-    let ra = bucket_rank(a.bucket)
-    let rb = bucket_rank(b.bucket)
-    let a_stab = ra == 3u64
-    let b_stab = rb == 3u64
-    if a_stab != b_stab {
-        return if a_stab { Ordering.Greater } else { Ordering.Less }
+    let ta = bucket_tier(a.bucket)
+    let tb = bucket_tier(b.bucket)
+    if ta != tb {
+        return if ta < tb { Ordering.Less } else { Ordering.Greater }
     }
     if a.score > b.score { return Ordering.Less }
     if a.score < b.score { return Ordering.Greater }
@@ -481,6 +480,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let new_cnt: u64 = 0u64
     let surge_cnt: u64 = 0u64
     let quiet_cnt: u64 = 0u64
+    let mixed_cnt: u64 = 0u64
     let stable_cnt: u64 = 0u64
 
     for cid in 0u64..n_clusters {
@@ -488,7 +488,11 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let a = accums[cid]
 
         let sum_base: u64 = 0u64
-        for bc in a.base_counts { sum_base += bc }
+        let max_base: u64 = 0u64
+        for bc in a.base_counts {
+            sum_base += bc
+            if bc > max_base { max_base = bc }
+        }
         let base_rate = sum_base.to_f64() / (total_base_secs / 60.0f64)
         let inc_rate = a.inc_count.to_f64() / (inc_secs / 60.0f64)
         let ratio_opt: Option<f64> = if base_rate > 0.0f64 {
@@ -500,20 +504,32 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         }
         let ratio_num = ratio_opt ?? 0.0f64
 
-        let agree_new: u64 = 0u64
-        let agree_surge: u64 = 0u64
-        let agree_quiet: u64 = 0u64
+        let up_cnt: u64 = 0u64
+        let down_cnt: u64 = 0u64
+        let up_strong = false
+        let down_strong = false
+        let max_up_ratio: f64 = ratio_num
         for bi in 0u64..n_base {
             let bc = a.base_counts[bi]
             let br_i = bc.to_f64() / (base_secs[bi] / 60.0f64)
-            if bc == 0u64 && a.inc_count >= cfg.min_new {
-                agree_new += 1u64
+            let is_up_i = (bc == 0u64 && a.inc_count >= cfg.min_new) ||
+                (bc > 0u64 && a.inc_count >= cfg.min_surge && br_i > 0.0f64 && (inc_rate / br_i) >= cfg.surge_ratio)
+            let is_down_i = bc > 0u64 && br_i > 0.0f64 && inc_rate <= br_i * cfg.quiet_drop_ratio
+            if is_up_i {
+                up_cnt += 1u64
+                if a.inc_count >= cfg.min_surge {
+                    up_strong = true
+                }
+                if br_i > 0.0f64 {
+                    let r_i = inc_rate / br_i
+                    if r_i > max_up_ratio { max_up_ratio = r_i }
+                }
             }
-            if bc > 0u64 && a.inc_count >= cfg.min_surge && br_i > 0.0f64 && (inc_rate / br_i) >= cfg.surge_ratio {
-                agree_surge += 1u64
-            }
-            if bc >= cfg.min_quiet_base && br_i > 0.0f64 && inc_rate <= br_i * cfg.quiet_drop_ratio {
-                agree_quiet += 1u64
+            if is_down_i {
+                down_cnt += 1u64
+                if bc >= cfg.min_quiet_base {
+                    down_strong = true
+                }
             }
         }
 
@@ -526,29 +542,37 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let agreement = "0/$n_base"
         let silence_caveat = ""
 
-        if sum_base == 0u64 && a.inc_count >= cfg.min_new {
+        if n_base > 0u64 && up_cnt == n_base && sum_base == 0u64 && a.inc_count >= cfg.min_new {
             bucket = "new"
             new_cnt += 1u64
-            agreement = "$agree_new/$n_base"
-            let ag_mult = 0.7f64 + 0.3f64 * (agree_new.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
-            score = sev * (2.5f64 + approx_ln(1.0f64 + a.inc_count.to_f64())) * ag_mult
-        } else if sum_base > 0u64 && a.inc_count >= cfg.min_surge && ratio_num >= cfg.surge_ratio {
+            agreement = "$up_cnt/$n_base"
+            score = sev * (2.5f64 + approx_ln(1.0f64 + a.inc_count.to_f64()))
+        } else if n_base > 0u64 && up_cnt == n_base && sum_base > 0u64 && a.inc_count >= cfg.min_surge {
             bucket = "surged"
             surge_cnt += 1u64
-            agreement = "$agree_surge/$n_base"
-            let ag_mult = 0.7f64 + 0.3f64 * (agree_surge.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
-            score = sev * approx_ln(1.0f64 + ratio_num) * approx_ln(1.0f64 + a.inc_count.to_f64()) * ag_mult
-        } else if sum_base >= cfg.min_quiet_base && base_rate > 0.0f64 && inc_rate <= base_rate * cfg.quiet_drop_ratio {
+            agreement = "$up_cnt/$n_base"
+            let eff_ratio = if max_up_ratio > 0.0f64 { max_up_ratio } else { cfg.surge_ratio }
+            score = sev * approx_ln(1.0f64 + eff_ratio) * approx_ln(1.0f64 + a.inc_count.to_f64())
+        } else if n_base > 0u64 && down_cnt == n_base && sum_base >= cfg.min_quiet_base {
             bucket = "quiet"
             quiet_cnt += 1u64
-            agreement = "$agree_quiet/$n_base"
+            agreement = "$down_cnt/$n_base"
             if svc_base >= 5u64 && svc_inc == 0u64 {
                 silence_caveat = "service_zero_logs_check_collector_or_replicas"
             }
-            let drop_frac = 1.0f64 - (inc_rate / base_rate)
+            let drop_frac = if base_rate > 0.0f64 { 1.0f64 - (inc_rate / base_rate) } else { 1.0f64 }
             let cav_mult = if silence_caveat.is_empty() { 1.8f64 } else { 0.9f64 }
-            let ag_mult = 0.7f64 + 0.3f64 * (agree_quiet.to_f64() / (if n_base > 0u64 { n_base.to_f64() } else { 1.0f64 }))
-            score = cav_mult * sev * approx_ln(1.0f64 + sum_base.to_f64()) * drop_frac * ag_mult
+            score = cav_mult * sev * approx_ln(1.0f64 + sum_base.to_f64()) * drop_frac
+        } else if n_base >= 2u64 && ((up_cnt > 0u64 && up_strong) || (down_cnt > 0u64 && down_strong)) {
+            bucket = "mixed"
+            mixed_cnt += 1u64
+            let best_agree = if up_cnt >= down_cnt { up_cnt } else { down_cnt }
+            agreement = "$best_agree/$n_base"
+            if up_cnt > 0u64 && up_strong {
+                score = sev * (2.0f64 + approx_ln(1.0f64 + a.inc_count.to_f64())) * 0.7f64
+            } else {
+                score = sev * approx_ln(1.0f64 + max_base.to_f64()) * 0.7f64
+            }
         } else {
             stable_cnt += 1u64
             if !cfg.include_stable {
@@ -557,7 +581,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             score = 0.0f64
         }
 
-        let samples: Vec<LineRef> = if bucket == "quiet" && a.inc_samples.is_empty() {
+        let samples: Vec<LineRef> = if (bucket == "quiet" || bucket == "mixed") && a.inc_samples.is_empty() {
             a.base_samples.clone()
         } else {
             a.inc_samples.clone()
@@ -588,6 +612,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
                 top_frame: c.top_frame.clone(),
                 template: c.template.clone(),
                 base_count: sum_base,
+                base_counts: a.base_counts.clone(),
                 inc_count: a.inc_count,
                 base_rate_per_min: round2(base_rate),
                 inc_rate_per_min: round2(inc_rate),
@@ -614,7 +639,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let earliest_idx: Option<u64> = .None
     for ci in 0u64..candidates.len() {
         let g = candidates[ci].group
-        if g.bucket == "stable" || g.event_ts.is_empty() {
+        if g.bucket == "stable" || g.bucket == "mixed" || g.event_ts.is_empty() {
             continue
         }
         let is_earlier = match earliest_idx {
@@ -644,6 +669,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let n_idx: u64 = 0u64
     let s_idx: u64 = 0u64
     let q_idx: u64 = 0u64
+    let m_idx: u64 = 0u64
     let b_idx: u64 = 0u64
     let high_ids: Vec<str> = []
     let included_anomalies: u64 = 0u64
@@ -651,7 +677,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     for si in selected {
         let cand = candidates[si]
         let g = cand.group
-        if g.bucket != "stable" {
+        if g.bucket != "stable" && g.bucket != "mixed" {
             included_anomalies += 1u64
         }
         let rid = if g.bucket == "new" {
@@ -663,11 +689,14 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         } else if g.bucket == "quiet" {
             q_idx += 1u64
             "Q$q_idx"
+        } else if g.bucket == "mixed" {
+            m_idx += 1u64
+            "M$m_idx"
         } else {
             b_idx += 1u64
             "B$b_idx"
         }
-        if g.bucket != "stable" && high_ids.len() < 8u64 && g.score >= 3.0f64 {
+        if g.bucket != "stable" && g.bucket != "mixed" && high_ids.len() < 8u64 && g.score >= 3.0f64 {
             high_ids.push(rid.clone())
         }
         let item = g.clone()
@@ -688,7 +717,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let loudest_err_pos: Option<u64> = .None
     for i in 0u64..out_groups.len() {
         let g = out_groups[i]
-        if g.bucket != "stable" && g.bucket != "quiet" && is_error_level(g.level) {
+        if (g.bucket == "new" || g.bucket == "surged") && is_error_level(g.level) {
             let better = match loudest_err_pos {
                 .None => true
                 .Some(p) => g.inc_count > out_groups[p].inc_count
@@ -705,7 +734,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         let other_err_pos: Option<u64> = .None
         for i in 0u64..out_groups.len() {
             let g = out_groups[i]
-            if i != lp && g.bucket != "stable" && g.bucket != "quiet" && is_error_level(g.level) && g.service != lg.service {
+            if i != lp && (g.bucket == "new" || g.bucket == "surged") && is_error_level(g.level) && g.service != lg.service {
                 let g_cid = out_cids[i]
                 if accums[g_cid].first_ts_ns is .Some(g_ts) {
                     let better = match other_err_pos {
@@ -751,7 +780,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     }
 
     DiffReport {
-        schema_version: "bloodtrail/v0.3",
+        schema_version: "bloodtrail/v0.4",
         files: files,
         summary: DiffSummary {
             baseline_count: n_base,
@@ -759,6 +788,7 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             new_groups: new_cnt,
             surged_groups: surge_cnt,
             quiet_groups: quiet_cnt,
+            mixed_groups: mixed_cnt,
             stable_groups: stable_cnt,
             omitted_by_top: omitted_by_top,
             bin_count: n_bins,
