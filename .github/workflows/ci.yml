@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.20
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.20
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          clang --version
+          blood --version
+
+      - name: Check, test, and lint
+        run: |
+          blood check --all-errors
+          blood test
+          blood lint
+
+      - name: Build release binary
+        run: |
+          blood build --release -o ./bloodtrail
+          ls -lh ./bloodtrail
+
+      - name: Smoke test CLI and citation checker
+        run: |
+          set -euo pipefail
+          python3 bench/generate_corpus.py
+          ./bloodtrail \
+            --baseline bench/corpus/01_pool_exhaustion/base.ndjson \
+            --incident bench/corpus/01_pool_exhaustion/inc.ndjson \
+            > /tmp/receipts.json
+          cat > /tmp/claims.json <<'EOF'
+          {
+            "hypotheses": [
+              {
+                "summary": "payments v2.14.0 exhausted its DB pool causing api-gateway 502s",
+                "confidence": "high",
+                "cited_ids": ["N1", "N2", "N3"],
+                "claimed_metrics": [
+                  {"id": "N2", "field": "inc_count", "value": "85"},
+                  {"id": "N3", "field": "service", "value": "payments"}
+                ],
+                "evidence_against": [],
+                "disconfirming_check": "check postgres pg_stat_activity"
+              }
+            ],
+            "explained_omissions": []
+          }
+          EOF
+          ./bloodtrail check --receipts /tmp/receipts.json --claims /tmp/claims.json
