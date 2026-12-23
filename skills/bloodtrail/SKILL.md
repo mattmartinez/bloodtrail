@@ -18,7 +18,7 @@ Use `bloodtrail` alongside raw log inspection whenever you compare a healthy bas
 ```
 
 2. Read the receipts file for counts, timestamps, service volumes, mismatches, and 1-indexed line pointers.
-3. Inspect raw log lines (`sed -n '<start>,<end>p' <incident>`) for the main error stack, key omitted receipts, or fields hidden in stable logs. Never rely on receipts alone.
+3. Inspect raw log lines (`sed -n '<start>,<end>p' <incident>`) for the main error stack, key omitted receipts, or fields hidden in stable logs. Never rely on receipts alone. If some requests still succeed after the change, count what separates them from the failures.
 4. Treat matching totals as suggestive. Check trace IDs, request IDs, or adjacent line order before claiming a request-level link, and state the time window for any count you report.
 5. Run `bloodtrail check --receipts "$out" --claims <claims.json>` when asked to verify structured claims. Never call output "verified" or "root cause".
 

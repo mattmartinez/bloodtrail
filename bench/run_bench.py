@@ -65,7 +65,7 @@ def build_prompt(arm: str) -> str:
 
 def run_single(incident_dir: str, arm: str) -> dict:
     inc_name = os.path.basename(incident_dir)
-    work = tempfile.mkdtemp(prefix=f"bloodtrail_{inc_name}_{arm}_")
+    work = tempfile.mkdtemp(prefix="inc_")
     try:
         if arm in ("A", "B"):
             shutil.copy2(os.path.join(incident_dir, "base.ndjson"), os.path.join(work, "base.ndjson"))

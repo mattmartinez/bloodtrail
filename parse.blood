@@ -223,7 +223,17 @@ priv fn is_empty_error_value(after_colon: str) -> bool {
         trimmed.len()
     }
     let tok = trimmed[0u64..end]
-    tok == "nil" || tok == "<nil>" || tok == "none" || tok == "null" || tok == "false" || tok == "0" || tok == "\"\""
+    if tok == "nil" || tok == "<nil>" || tok == "null" || tok == "\"\"" { return true }
+    if tok != "none" && tok != "false" && tok != "0" { return false }
+    end == trimmed.len() || trimmed.byte(end) != 32u8
+}
+
+priv fn has_phrase_with_value(low: str, phrase: str) -> bool {
+    let parts = low.split(phrase)
+    for i in 1u64..parts.len() {
+        if parts[i].trim().is_empty() || !is_empty_error_value(parts[i]) { return true }
+    }
+    false
 }
 
 priv fn has_typed_error_colon(low: str) -> bool {
@@ -248,8 +258,7 @@ priv fn has_typed_error_colon(low: str) -> bool {
 }
 
 priv fn has_request_error_phrase(low: str) -> bool {
-    low == "request error" || low.starts_with("request error:") ||
-        low.ends_with(" request error") || low.contains("request error:")
+    low == "request error" || low.ends_with(" request error") || has_phrase_with_value(low, "request error:")
 }
 
 priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
@@ -263,7 +272,7 @@ priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
         (low.starts_with("err:") && !is_empty_error_value(low[4u64..low.len()]))
     if low.starts_with("severe:") || starts_err ||
         low.starts_with("fail:") || low.starts_with("failed to ") ||
-        low.contains("rpc error:") || low.contains("exception:") ||
+        has_phrase_with_value(low, "rpc error:") || low.contains("keyerror:") || low.contains("exception:") ||
         low.contains("exception in ") || low.contains("exception while ") ||
         low.contains("traceback (most recent call last)") || low.starts_with("traceback:") ||
         has_typed_error_colon(low) || has_request_error_phrase(low) ||

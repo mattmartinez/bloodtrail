@@ -83,6 +83,8 @@ priv struct StoryBeat {
     pub lead_ns: Option<i64>,
     pub related_ids: Vec<str>,
     pub last_burst_template: str,
+    pub last_burst_ns: Option<i64>,
+    pub last_burst_line: u64,
     pub max_score: f64,
     pub is_one_off_burst: bool,
 }
@@ -440,6 +442,8 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                     beats[bi].related_ids.push(g.id.clone())
                     if beats[bi].is_one_off_burst {
                         beats[bi].last_burst_template = g.template.clone()
+                        beats[bi].last_burst_ns = g_ns
+                        beats[bi].last_burst_line = g.event_line
                     }
                 }
                 merged = true
@@ -453,6 +457,8 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
                 lead_ns: g_ns,
                 related_ids: [],
                 last_burst_template: "",
+                last_burst_ns: .None,
+                last_burst_line: 0u64,
                 max_score: g.score,
                 is_one_off_burst: one_off,
             })
@@ -585,7 +591,9 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         if !b.related_ids.is_empty() {
             let rel_joined = std.text.join(b.related_ids, ", ")
             let rel_note = if b.is_one_off_burst && !b.last_burst_template.is_empty() && b.last_burst_template != g.template {
-                "+${b.related_ids.len()} related: $rel_joined (last: ${trunc_smart(b.last_burst_template, 44u64)})"
+                let last_off = fmt_offset(win_start, b.last_burst_ns)
+                let last_ln = if b.last_burst_line > 0u64 { " L${b.last_burst_line}" } else { "" }
+                "+${b.related_ids.len()} related: $rel_joined (last $last_off$last_ln: ${trunc_smart(b.last_burst_template, 44u64)})"
             } else {
                 "+${b.related_ids.len()} related: $rel_joined"
             }

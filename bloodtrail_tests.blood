@@ -489,10 +489,19 @@ test "python error types and tracebacks infer error level without false positive
 {"ts":"2026-12-23T14:00:03Z","service":"emailservice","level":"","msg":"traceback logging disabled"}
 {"ts":"2026-12-23T14:00:04Z","service":"emailservice","level":"","msg":"exception handler registered"}
 {"ts":"2026-12-23T14:00:05Z","service":"emailservice","level":"","msg":"request error rate 0.0 percent"}
-{"ts":"2026-12-23T14:00:06Z","service":"emailservice","level":"","msg":"Traceback (most recent call last):"}
-{"ts":"2026-12-23T14:00:07Z","service":"emailservice","level":"","msg":"AttributeError: _Server object has no attribute Check"}
-{"ts":"2026-12-23T14:00:08Z","service":"emailservice","level":"","msg":"TypeError: missing 1 required positional argument"}
-{"ts":"2026-12-23T14:00:09Z","service":"emailservice","level":"","msg":"last_error: connection reset"}
+{"ts":"2026-12-23T14:00:06Z","service":"emailservice","level":"","msg":"request error: nil"}
+{"ts":"2026-12-23T14:00:07Z","service":"emailservice","level":"","msg":"rpc error: none"}
+{"ts":"2026-12-23T14:00:08Z","service":"emailservice","level":"","msg":"LastError: 0"}
+{"ts":"2026-12-23T14:00:09Z","service":"emailservice","level":"","msg":"Traceback (most recent call last):"}
+{"ts":"2026-12-23T14:00:10Z","service":"emailservice","level":"","msg":"AttributeError: _Server object has no attribute Check"}
+{"ts":"2026-12-23T14:00:11Z","service":"emailservice","level":"","msg":"TypeError: missing 1 required positional argument"}
+{"ts":"2026-12-23T14:00:12Z","service":"emailservice","level":"","msg":"last_error: connection reset"}
+{"ts":"2026-12-23T14:00:13Z","service":"emailservice","level":"","msg":"KeyError: 0"}
+{"ts":"2026-12-23T14:00:14Z","service":"emailservice","level":"","msg":"KeyError: None"}
+{"ts":"2026-12-23T14:00:15Z","service":"emailservice","level":"","msg":"error: 0 of 3 replicas ready"}
+{"ts":"2026-12-23T14:00:16Z","service":"emailservice","level":"","msg":"Error: none of the brokers responded"}
+{"ts":"2026-12-23T14:00:17Z","service":"emailservice","level":"","msg":"ConnectionError: 0 bytes read"}
+{"ts":"2026-12-23T14:00:18Z","service":"emailservice","level":"","msg":"request error:"}
 """
     let rep = run_diff(
         [parse_ndjson_content("b.ndjson", base)],
@@ -508,8 +517,8 @@ test "python error types and tracebacks infer error level without false positive
             info_count += 1u64
         }
     }
-    assert err_count == 4u64
-    assert info_count == 6u64
+    assert err_count == 10u64
+    assert info_count == 9u64
 }
 
 test "story keeps 2x errors visible, preserves changed first and row order, and appends burst tail" {
@@ -531,8 +540,14 @@ test "story keeps 2x errors visible, preserves changed first and row order, and 
         DiffConfig {},
     )
     let card22 = render_story_report(rep22, false)
-    assert card22.contains("payment ledger write rejected")
-    assert card22.contains("(last: Ad Service started listening on <NUM>)")
+    let err_rows: u64 = 0u64
+    for ln in card22.lines() {
+        if ln.starts_with("+0:11") && ln.contains("payment ledger write rejected") && ln.contains(" 2  N1") && ln.ends_with("L4") {
+            err_rows += 1u64
+        }
+    }
+    assert err_rows == 1u64
+    assert card22.contains("(last +0:14 L7: Ad Service started listening on <NUM>)")
 
     let inc33 = """
 {"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"ok"}

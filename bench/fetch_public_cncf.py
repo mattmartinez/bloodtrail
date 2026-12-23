@@ -82,6 +82,12 @@ def convert_case(case_dir: str) -> tuple[int, int]:
                 "error_type": row.get("error") or "",
                 "msg": row.get("message") or "",
             }
+            pod = (row.get("pod_name") or row.get("pod") or "").strip()
+            if pod:
+                rec["pod"] = pod
+            node = (row.get("node_name") or row.get("node") or "").strip()
+            if node:
+                rec["node"] = node
             line = json.dumps(rec) + "\n"
             if ts_ns < inject_ns:
                 fb.write(line)
