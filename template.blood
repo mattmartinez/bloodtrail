@@ -132,6 +132,60 @@ priv fn is_rfc3339_like(s: str) -> bool {
         s.byte(13u64) == 58u8 && s.byte(16u64) == 58u8
 }
 
+priv fn is_time_of_day(s: str) -> bool {
+    // Match HH:MM:SS or HH:MM:SS.mmm (e.g. Redis / syslog bare timestamps)
+    if s.len() < 8u64 { return false }
+    if s.byte(2u64) != 58u8 || s.byte(5u64) != 58u8 { return false }
+    if !std.text.is_ascii_digit(s.byte(0u64)) || !std.text.is_ascii_digit(s.byte(1u64)) ||
+        !std.text.is_ascii_digit(s.byte(3u64)) || !std.text.is_ascii_digit(s.byte(4u64)) ||
+        !std.text.is_ascii_digit(s.byte(6u64)) || !std.text.is_ascii_digit(s.byte(7u64)) {
+        return false
+    }
+    if s.len() == 8u64 { return true }
+    if s.byte(8u64) == 46u8 && s.len() > 9u64 {
+        return is_all_digits(s[9u64..s.len()])
+    }
+    false
+}
+
+priv fn is_pid_role_token(s: str) -> bool {
+    // Match Redis/daemon "<PID>:<ROLE>" like "49:C", "1203:M"
+    let cpos = s.find(":") catch { std.NotFound { .. } => s.len() }
+    if cpos == 0u64 || cpos + 2u64 != s.len() { return false }
+    is_all_digits(s[0..cpos]) && std.text.is_ascii_alpha(s.byte(cpos + 1u64))
+}
+
+priv fn looks_like_dynamic_segment(seg: str) -> bool {
+    if seg.is_empty() { return false }
+    if is_number_token(seg) || is_uuid_token(seg) { return true }
+    if seg.len() >= 6u64 && has_digit(seg) {
+        let alnum = for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if alnum { return true }
+    }
+    false
+}
+
+pub fn normalize_path_like(s: str) -> str {
+    if !s.starts_with("/") { return s.clone() }
+    let parts = s.split("/")
+    let out: Vec<str> = []
+    for p in parts {
+        if looks_like_dynamic_segment(p) {
+            out.push("<ID>")
+        } else {
+            out.push(p.clone())
+        }
+    }
+    std.text.join(out, "/")
+}
+
 priv fn mask_pod_suffix(s: str) -> Option<str> {
     // Match k8s Deployment pod names like "payments-7f9b8c9d4-xk2lp"
     let parts = s.split("-")
@@ -165,12 +219,14 @@ priv fn mask_atom(raw: str) -> str {
         return "$k=$mv"
     }
 
-    if is_rfc3339_like(s) { return "<TS>" }
+    if is_rfc3339_like(s) || is_time_of_day(s) { return "<TS>" }
+    if is_pid_role_token(s) { return "<PID>" }
     if is_uuid_token(s) { return "<UUID>" }
     if is_ipv4_token(s) { return "<IP>" }
     if is_duration_token(s) { return "<DUR>" }
     if is_size_token(s) { return "<SIZE>" }
     if is_number_token(s) { return "<NUM>" }
+    if s.starts_with("/") && s.len() > 1u64 { return normalize_path_like(s) }
 
     if s.starts_with("0x") || s.starts_with("0X") {
         let rest = s[2u64..s.len()]
@@ -183,6 +239,17 @@ priv fn mask_atom(raw: str) -> str {
     }
     if s.len() >= 8u64 && is_all_hex(s) && has_digit(s) {
         return "<HEX>"
+    }
+    // Mask opaque uppercase alphanumeric IDs/SKUs (e.g. "2ZYFJ3GM2N", "6E92ZMYYFZ")
+    if s.len() >= 8u64 && has_digit(s) {
+        let upper_alnum = for i in 0u64..s.len() {
+            let b = s.byte(i)
+            let ok = (b >= 65u8 && b <= 90u8) || std.text.is_ascii_digit(b)
+            if !ok { break false }
+        } else {
+            true
+        }
+        if upper_alnum { return "<ID>" }
     }
     if mask_pod_suffix(s) is .Some(masked) {
         return masked
@@ -234,12 +301,13 @@ pub fn tokenize_and_mask(msg: str) -> Vec<str> {
 }
 
 pub fn build_struct_key(rec: LogRecord) -> str {
-    "${rec.service}|${rec.level}|${rec.event}|${rec.error_type}|${rec.status_code}|${rec.top_frame}"
+    let norm_evt = normalize_path_like(rec.event)
+    "${rec.service}|${rec.level}|$norm_evt|${rec.error_type}|${rec.status_code}|${rec.top_frame}"
 }
 
 priv fn is_wildcard(tok: str) -> bool {
     tok == "<*>" || tok == "<NUM>" || tok == "<UUID>" || tok == "<IP>" ||
-        tok == "<HEX>" || tok == "<TS>" || tok == "<DUR>" || tok == "<SIZE>"
+        tok == "<HEX>" || tok == "<TS>" || tok == "<DUR>" || tok == "<SIZE>" || tok == "<PID>"
 }
 
 priv fn bucket_key(struct_key: str, tokens: [str]) -> str {

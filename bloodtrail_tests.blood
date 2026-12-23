@@ -237,3 +237,42 @@ test "multi-baseline reports agreement across both baselines" {
     assert rep.groups[0u64].id == "N1"
     assert rep.groups[0u64].baseline_agreement == "2/2"
 }
+
+test "folds real redis pid/time tokens and dynamic url path ids" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"redis","level":"info","msg":"49:C 15 Jan 2024 21:38:49.057 * DB saved on disk"}
+{"ts":"2026-12-23T13:01:00Z","service":"frontend","level":"debug","event":"/product/6E92ZMYYFZ","msg":"serving product page"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"redis","level":"info","msg":"50:C 15 Jan 2024 21:43:50.064 * DB saved on disk"}
+{"ts":"2026-12-23T14:01:00Z","service":"frontend","level":"debug","event":"/product/9A81KLPQ12","msg":"serving product page"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig {},
+    )
+    assert rep.summary.new_groups == 0u64
+    assert rep.summary.surged_groups == 0u64
+    assert rep.summary.stable_groups == 2u64
+}
+
+test "infers error severity from blank-level messages and masks uppercase product ids" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 2ZYFJ3GM2N"}
+{"ts":"2026-12-23T13:01:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= 6E92ZMYYFZ"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"recommendationservice","level":"","msg":"Recv ListRecommendations product_ids= OLJCESPC7Z"}
+{"ts":"2026-12-23T14:01:00Z","service":"adservice","level":"","msg":"SEVERE: Exception while executing runnable io.grpc.StatusRuntimeException"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig {},
+    )
+    assert rep.summary.new_groups == 1u64
+    assert rep.summary.stable_groups == 1u64
+    assert rep.groups[0u64].service == "adservice"
+    assert rep.groups[0u64].level == "error"
+}

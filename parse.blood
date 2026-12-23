@@ -215,6 +215,25 @@ priv fn is_continuation_line(raw: str) -> bool {
     t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):")
 }
 
+priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
+    if !error_type.is_empty() { return "error" }
+    let low = std.text.ascii_lower_str(msg.trim())
+    if low.starts_with("fatal:") || low.starts_with("panic:") || low.starts_with("crit:") || low.contains("out of memory") {
+        return "fatal"
+    }
+    if low.starts_with("severe:") || low.starts_with("error:") || low.starts_with("err:") ||
+        low.contains("rpc error:") || low.contains("exception ") || low.starts_with("fail:") {
+        return "error"
+    }
+    if low.starts_with("warn:") || low.starts_with("warning:") {
+        return "warn"
+    }
+    if low.starts_with("debug:") || low.starts_with("trace:") {
+        return "debug"
+    }
+    "info"
+}
+
 priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
     let trimmed = line.trim()
     if !trimmed.starts_with("{") {
@@ -318,6 +337,10 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
     let first_msg = match msg.find("\n") catch { std.NotFound { .. } => msg.len() } {
         pos if pos < msg.len() => msg[0..pos].clone()
         _ => msg
+    }
+
+    if level_raw.is_empty() && level == "info" {
+        level = infer_level_from_msg(first_msg, error_type)
     }
 
     .Some(LogRecord {

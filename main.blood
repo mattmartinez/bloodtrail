@@ -4,7 +4,7 @@ namespace bloodtrail
 
 priv fn usage_text() -> str {
     """
-    bloodtrail — offline baseline-vs-incident log diff & citation checker
+    bloodtrail: offline baseline and incident log diff and citation checker
 
     Usage:
       bloodtrail --baseline <FILE> [--baseline <FILE>...] --incident <FILE> [options]

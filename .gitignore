@@ -1,7 +1,14 @@
 .blood/
 /bloodtrail
 bench/corpus/
+bench/public/
 bench/results/
+local-logs/
+private-logs/
+*.ndjson
+*.jsonl
+receipts*.json
+claims*.json
 __pycache__/
 *.pyc
 .venv/
