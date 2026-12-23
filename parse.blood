@@ -1,8 +1,5 @@
 namespace bloodtrail
 
-// Log record parsing for Loki JSONL, OTel/structured JSONL, journald JSON,
-// and plain-text fallback, with multi-line stack-trace joining.
-
 pub struct LogRecord {
     pub line_no: u64,
     pub ts_ns: Option<i64>,
@@ -65,7 +62,6 @@ pub fn normalize_level(raw: str) -> str {
 pub fn parse_ts_str(raw: str) -> Option<i64> {
     let s = raw.trim()
     if s.is_empty() { return .None }
-    // Try RFC3339 first (e.g. 2026-12-23T14:02:41.123Z)
     let rfc: Option<i64> = try {
         let t = std.time.parse_rfc3339(s)?
         .Some(t.ns)
@@ -75,7 +71,7 @@ pub fn parse_ts_str(raw: str) -> Option<i64> {
     if rfc is .Some(_) {
         return rfc
     }
-    // Try integer epoch: sec (~1e9), ms (~1e12), us (~1e15, journald), ns (~1e18, Loki)
+    // Epoch scale thresholds: journald uses microseconds (~1e15) and Loki uses nanoseconds (~1e18).
     let num_opt: Option<i64> = try {
         .Some(std.num.parse_i64(s)?)
     } catch {
@@ -290,7 +286,7 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
     let stack = first_from_two(c, sub, ["stack", "stacktrace", "stack_trace", "exception.stacktrace"])
     let msg = first_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "error", "err"])
 
-    // If Loki wrapped an inner JSON object inside "line", unwrap helpful fields cleanly.
+    // Loki wraps JSON log payloads inside a string "line" field.
     if msg.starts_with("{") {
         let inner_bytes = std.bytes.of_str(msg)
         let inner = std.json.Cursor.new(inner_bytes.view_of())
@@ -337,7 +333,6 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
         ""
     }
 
-    // Keep first line of multiline message for template mining; stack frame is already captured.
     let first_msg = match msg.find("\n") catch { std.NotFound { .. } => msg.len() } {
         pos if pos < msg.len() => msg[0..pos].clone()
         _ => msg
@@ -384,7 +379,6 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
         }
     }
 
-    // Detect level/service tokens at start of plain text line (e.g. "2026-... ERROR payments: ...")
     let idx = start_idx
     let level_seen = false
     while idx < parts.len() && idx < start_idx + 3u64 {
@@ -448,7 +442,6 @@ pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
             blank_lines += 1u64
             continue
         }
-        // Attach plain-text stack trace continuation lines to previous record.
         if !trimmed.starts_with("{") && !records.is_empty() && is_continuation_line(raw) {
             continuation_lines += 1u64
             let last_idx = records.len() - 1u64

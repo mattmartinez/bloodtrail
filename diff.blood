@@ -1,7 +1,5 @@
 namespace bloodtrail
 
-// Multi-baseline rate-normalized diff engine with silence-caveat checks and raw line receipts.
-
 @derive(std.Json, std.Eq, std.Show)
 pub struct LineRef {
     pub source: str,
@@ -112,7 +110,7 @@ priv struct GroupAccum {
     pub base_samples: Vec<LineRef>,
 }
 
-// Pure-Blood natural log approximation for positive x (fast, deterministic, no FFI).
+// Blood std exposes no natural log function; use 4-term atanh series after range reduction.
 pub fn approx_ln(x_in: f64) -> f64 {
     if x_in <= 0.0f64 { return 0.0f64 }
     let x = x_in
@@ -125,7 +123,6 @@ pub fn approx_ln(x_in: f64) -> f64 {
         x = x * 2.0f64
         k -= 1i64
     }
-    // ln(x) = 2 * (y + y^3/3 + y^5/5 + y^7/7) where y = (x-1)/(x+1)
     let y = (x - 1.0f64) / (x + 1.0f64)
     let y2 = y * y
     let term = y
@@ -207,7 +204,6 @@ priv fn bucket_rank(b: str) -> u64 {
 }
 
 priv fn cmp_receipts(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
-    // Primary: anomaly buckets before stable; within anomalies sort by score descending.
     let ra = bucket_rank(a.bucket)
     let rb = bucket_rank(b.bucket)
     let a_stab = ra == 3u64
@@ -239,7 +235,6 @@ priv fn cmp_receipts_time(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
 pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: DiffConfig) -> DiffReport {
     let n_base = baselines.len()
 
-    // Window durations and file stats.
     let base_secs: Vec<f64> = []
     let files: Vec<FileStats> = []
     for i in 0u64..n_base {
@@ -250,7 +245,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let inc_secs = effective_window_secs(incident, cfg.incident_secs_override)
     files.push(build_file_stats("incident", incident, inc_secs))
 
-    // Pass 1: Observe all records across every baseline and incident jointly.
     let miner = miner_new()
     for i in 0u64..n_base {
         for rec in baselines[i].records {
@@ -285,12 +279,10 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         })
     }
 
-    // Per-service total line counts to detect pipeline/collector silence.
     let svc_base_total: Map<str, u64> = Map.new()
     let svc_inc_total: Map<str, u64> = Map.new()
     let all_services: Set<str> = Set.new()
 
-    // Pass 2: Assign baseline records.
     for bi in 0u64..n_base {
         let bpath = baselines[bi].path.clone()
         for rec in baselines[bi].records {
@@ -315,7 +307,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         }
     }
 
-    // Pass 2: Assign incident records.
     let ipath = incident.path.clone()
     for rec in incident.records {
         all_services.insert(rec.service.clone())
@@ -368,7 +359,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         }
     }
 
-    // Build per-service volume summary.
     let total_base_secs: f64 = 0.0f64
     for s in base_secs { total_base_secs = total_base_secs + s }
     if total_base_secs <= 0.0f64 { total_base_secs = 60.0f64 }
@@ -410,7 +400,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         })
     }
 
-    // Classify and score every cluster.
     let raw_groups: Vec<ReceiptGroup> = []
     let new_cnt: u64 = 0u64
     let surge_cnt: u64 = 0u64
@@ -434,7 +423,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
         }
         let ratio_num = ratio_opt ?? 0.0f64
 
-        // Count how many individual baselines agree with each classification.
         let agree_new: u64 = 0u64
         let agree_surge: u64 = 0u64
         let agree_quiet: u64 = 0u64
@@ -549,7 +537,6 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
 
     raw_groups.sort_by({ a, b => cmp_receipts(a, b) })
 
-    // Truncate to cfg.top and assign stable per-bucket receipt IDs (N1.., S1.., Q1.., B1..).
     let out_groups: Vec<ReceiptGroup> = []
     let n_idx: u64 = 0u64
     let s_idx: u64 = 0u64

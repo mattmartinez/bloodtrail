@@ -1,9 +1,5 @@
 namespace bloodtrail
 
-// Structured-first grouping + joint two-pass Drain-style template mining.
-// Both baseline(s) and incident logs feed the same clusterer before counting so
-// baseline and incident lines never split into different templates for the same event.
-
 pub struct TemplateCluster {
     pub id: u64,
     pub struct_key: str,
@@ -72,7 +68,6 @@ priv fn is_uuid_token(s: str) -> bool {
 }
 
 priv fn is_ipv4_token(s: str) -> bool {
-    // Strip optional :port suffix
     let host = match s.find(":") catch { std.NotFound { .. } => s.len() } {
         pos if pos < s.len() => {
             let port = s[(pos + 1u64)..s.len()]
@@ -133,7 +128,6 @@ priv fn is_rfc3339_like(s: str) -> bool {
 }
 
 priv fn is_time_of_day(s: str) -> bool {
-    // Match HH:MM:SS or HH:MM:SS.mmm (e.g. Redis / syslog bare timestamps)
     if s.len() < 8u64 { return false }
     if s.byte(2u64) != 58u8 || s.byte(5u64) != 58u8 { return false }
     if !std.text.is_ascii_digit(s.byte(0u64)) || !std.text.is_ascii_digit(s.byte(1u64)) ||
@@ -149,7 +143,7 @@ priv fn is_time_of_day(s: str) -> bool {
 }
 
 priv fn is_pid_role_token(s: str) -> bool {
-    // Match Redis/daemon "<PID>:<ROLE>" like "49:C", "1203:M"
+    // Redis emits "<PID>:<role>" headers such as "49:C" and "1203:M".
     let cpos = s.find(":") catch { std.NotFound { .. } => s.len() }
     if cpos == 0u64 || cpos + 2u64 != s.len() { return false }
     is_all_digits(s[0..cpos]) && std.text.is_ascii_alpha(s.byte(cpos + 1u64))
@@ -187,7 +181,6 @@ pub fn normalize_path_like(s: str) -> str {
 }
 
 priv fn mask_pod_suffix(s: str) -> Option<str> {
-    // Match k8s Deployment pod names like "payments-7f9b8c9d4-xk2lp"
     let parts = s.split("-")
     if parts.len() < 3u64 { return .None }
     let last = parts[parts.len() - 1u64]
@@ -206,11 +199,9 @@ priv fn mask_pod_suffix(s: str) -> Option<str> {
 }
 
 priv fn mask_atom(raw: str) -> str {
-    // Strip surrounding quotes/punctuation carefully while keeping key semantics.
     let s = raw.trim()
     if s.is_empty() { return "" }
 
-    // Preserve key=value structure by masking only the value side.
     let eq_pos = s.find("=") catch { std.NotFound { .. } => s.len() }
     if eq_pos > 0u64 && eq_pos + 1u64 < s.len() {
         let k = s[0..eq_pos]
@@ -240,7 +231,6 @@ priv fn mask_atom(raw: str) -> str {
     if s.len() >= 8u64 && is_all_hex(s) && has_digit(s) {
         return "<HEX>"
     }
-    // Mask opaque uppercase alphanumeric IDs/SKUs (e.g. "2ZYFJ3GM2N", "6E92ZMYYFZ")
     if s.len() >= 8u64 && has_digit(s) {
         let upper_alnum = for i in 0u64..s.len() {
             let b = s.byte(i)
@@ -344,7 +334,6 @@ priv fn similarity_ok(a: [str], b: [str]) -> bool {
         }
     }
     if concrete == 0u64 { return true }
-    // Require >= 65% positional agreement (matches * 100 >= len * 65)
     matches * 100u64 >= a.len() * 65u64
 }
 
@@ -389,8 +378,6 @@ pub fn miner_new() -> JointMiner {
     }
 }
 
-// Pass 1: Feed all records from every baseline and incident file to discover the joint
-// canonical template set.
 pub fn miner_observe(mut m: JointMiner, rec: LogRecord) {
     let sk = build_struct_key(rec)
     let toks = tokenize_and_mask(rec.message)
@@ -447,7 +434,6 @@ pub fn miner_observe(mut m: JointMiner, rec: LogRecord) {
     m.buckets.insert(move bk, move list)
 }
 
-// Collapse any clusters that became identical after wildcard generalization.
 pub fn miner_finalize(mut m: JointMiner) {
     let unique: Vec<TemplateCluster> = []
     let seen: Map<str, u64> = Map.new()
@@ -484,7 +470,6 @@ pub fn miner_finalize(mut m: JointMiner) {
     m.buckets = new_buckets
 }
 
-// Pass 2: Deterministically assign any record to its finalized cluster ID.
 pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
     let sk = build_struct_key(rec)
     let toks = tokenize_and_mask(rec.message)
@@ -503,7 +488,6 @@ pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
         if best_cid is .Some(cid) {
             return cid
         }
-        // Fallback within bucket by similarity
         for cid in ids {
             if similarity_ok(m.clusters[cid].tokens.view_of(), toks.view_of()) {
                 return cid

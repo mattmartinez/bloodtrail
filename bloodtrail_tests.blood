@@ -1,7 +1,5 @@
 namespace bloodtrail
 
-// Unit tests, MemFs CLI tests, and std.Tape property tests for bloodtrail.
-
 test "parses loki, otel, journald, plain text, and multiline stacks" {
     let sample = """
 {"ts":"2026-12-23T14:00:01Z","labels":{"service":"payments","level":"error","pod":"payments-7f9b8c9d4-xk2lp"},"line":"{\\"msg\\":\\"conn timeout after 500ms\\",\\"trace_id\\":\\"t1\\",\\"error_type\\":\\"PoolExhausted\\"}"}
@@ -100,7 +98,6 @@ test "claim checker catches bad counts, unknown IDs, and unmentioned high anomal
 """
     let rep = run_diff([parse_ndjson_content("b.ndjson", base)], parse_ndjson_content("i.ndjson", inc), DiffConfig {})
 
-    // Good claims citing N1 and explaining omission of N2
     let good = ClaimsInput {
         hypotheses: [
             HypothesisClaim {
@@ -117,11 +114,11 @@ test "claim checker catches bad counts, unknown IDs, and unmentioned high anomal
         explained_omissions: ["N2"],
     }
     let res_good = check_claims(rep, good)
-    assert res_good.status == "citations_checked"
+    assert res_good.status == CheckStatus.citations_checked
+    assert std.json.encode(res_good).contains("\"status\":\"citations_checked\"")
     assert res_good.unmentioned_high_anomalies.is_empty()
     assert res_good.rendered_timeline.len() == 1u64
 
-    // Bad claims: invented ID, wrong count, and omits N2 without explaining
     let bad = ClaimsInput {
         hypotheses: [
             HypothesisClaim {
@@ -138,7 +135,8 @@ test "claim checker catches bad counts, unknown IDs, and unmentioned high anomal
         explained_omissions: [],
     }
     let res_bad = check_claims(rep, bad)
-    assert res_bad.status == "citations_failed"
+    assert res_bad.status == CheckStatus.citations_failed
+    assert std.json.encode(res_bad).contains("\"status\":\"citations_failed\"")
     assert res_bad.errors.len() == 2u64
     assert res_bad.unmentioned_high_anomalies.len() == 1u64
     assert res_bad.unmentioned_high_anomalies[0u64].id == "N2"
@@ -193,7 +191,6 @@ test "property: total line conservation and valid 1-indexed line pointers" (seed
     let cfg = DiffConfig { include_stable: true, top: 100u64 }
     let rep = run_diff([b_parsed], i_parsed, cfg)
 
-    // Total counts across all clusters must conserve exact input record counts.
     let sum_b: u64 = 0u64
     let sum_i: u64 = 0u64
     for g in rep.groups {

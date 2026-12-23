@@ -1,8 +1,10 @@
 namespace bloodtrail
 
-// Structured JSON claim and omission checker ("citations_checked", never "verified").
-// Verifies cited receipt IDs, checks exact numeric/service/timestamp claims against receipts,
-// renders exact timeline rows directly from receipts, and lists unmentioned high-ranked anomalies.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum CheckStatus {
+    citations_checked,
+    citations_failed,
+}
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct ClaimedMetric {
@@ -55,7 +57,8 @@ pub struct TimelineEntry {
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct CheckResult {
-    pub status: str,
+    pub status: CheckStatus,
+    pub wording_note: str,
     pub errors: Vec<str>,
     pub warnings: Vec<str>,
     pub unmentioned_high_anomalies: Vec<OmittedAnomaly>,
@@ -177,7 +180,6 @@ pub fn check_claims(report: DiffReport, claims: ClaimsInput) -> CheckResult {
         }
     }
 
-    // Surface every high-ranked anomaly that the story neither cited nor explicitly omitted.
     let unmentioned: Vec<OmittedAnomaly> = []
     for hid in report.summary.high_ranked_ids {
         if !cited_set.contains(hid) && !omitted_explained.contains(hid) {
@@ -197,7 +199,6 @@ pub fn check_claims(report: DiffReport, claims: ClaimsInput) -> CheckResult {
         }
     }
 
-    // Render exact chronological timeline directly from cited receipts.
     let timeline: Vec<TimelineEntry> = []
     for cid in cited_set.items_view() {
         if by_id.get_cloned(cid) is .Some(gi) {
@@ -218,9 +219,10 @@ pub fn check_claims(report: DiffReport, claims: ClaimsInput) -> CheckResult {
     }
     timeline.sort_by({ a, b => cmp_timeline(a, b) })
 
-    let status = if errors.is_empty() { "citations_checked" } else { "citations_failed" }
+    let status = if errors.is_empty() { CheckStatus.citations_checked } else { CheckStatus.citations_failed }
     CheckResult {
         status: status,
+        wording_note: "receipt IDs and claimed_metrics checked; prose wording not checked",
         errors: errors,
         warnings: warnings,
         unmentioned_high_anomalies: unmentioned,

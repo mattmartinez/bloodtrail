@@ -1,7 +1,5 @@
 namespace bloodtrail
 
-// Human-readable terminal formatter for DiffReport (--format text / --timeline).
-
 priv fn pad_right(s: str, width: u64) -> str {
     if s.len() >= width {
         let cut = s.floor_char_boundary(width)
@@ -33,7 +31,6 @@ priv fn trunc_line(s: str, max_len: u64) -> str {
 
 priv fn short_ts(ts: str) -> str {
     if ts.is_empty() { return "-" }
-    // Trim nanosecond fraction ("2024-11-18T04:51:53.123456Z" -> "2024-11-18T04:51:53Z")
     if ts.len() > 20u64 && ts.byte(19u64) == 46u8 {
         let s = ts[0..19u64].clone()
         s.push("Z")
@@ -45,7 +42,6 @@ priv fn short_ts(ts: str) -> str {
 pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
     let out = std.bytes.Bytes.new()
 
-    // File summary header
     let base_lines: u64 = 0u64
     let inc_lines: u64 = 0u64
     let inc_win = ""
@@ -64,7 +60,6 @@ pub fn render_text_report(rep: DiffReport, timeline_order: bool) -> str {
     out.push_str("bloodtrail: baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
     out.push_str("clusters=${s.total_clusters} (new=${s.new_groups}, surged=${s.surged_groups}, quiet=${s.quiet_groups}, stable=${s.stable_groups}) | sort=$order_label\n")
 
-    // Surface notable service-level volume caveats first.
     let wrote_cav = false
     for sv in rep.service_volumes {
         if !sv.pipeline_caveat.is_empty() {

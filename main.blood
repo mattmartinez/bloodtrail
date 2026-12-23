@@ -1,7 +1,5 @@
 namespace bloodtrail
 
-// CLI entry point for bloodtrail (baseline-vs-incident log diff + structured citation checker).
-
 priv fn usage_text() -> str {
     """
     bloodtrail: offline baseline and incident log diff and citation checker
@@ -116,7 +114,7 @@ priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     let res = check_claims(report, claims)
-    let ok = res.status == "citations_checked"
+    let ok = res.status == CheckStatus.citations_checked
     let out = encode_out(res, compact)
     let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
     if ok { 0u8 } else { 1u8 }
@@ -242,7 +240,7 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
         let args = std.os.args()
         run_cli(args.view_of())
     }
