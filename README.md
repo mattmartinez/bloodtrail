@@ -53,6 +53,22 @@ Hosts without a native Blood toolchain, such as Intel macOS, use the `wasm-porta
 	ln -sfn ~/.local/share/bloodtrail/skills/bloodtrail ~/.claude/skills/bloodtrail
 ```
 
+### Install with an agent
+
+Paste this prompt into Claude Code, Antigravity, or Codex to install the latest release for your platform.
+
+```text
+Install bloodtrail from the latest GitHub Release of mattmartinez/bloodtrail.
+
+1. Detect my OS and CPU architecture (uname -s and uname -m). Pick the matching release tarball (linux-x86_64, linux-arm64, macos-arm64, or wasm-portable for Intel macOS and other hosts; wasm-portable requires Node.js 18 or newer).
+2. Download the tarball and SHA256SUMS.txt into a temp directory and verify the SHA-256 checksum before extracting.
+3. Extract into ~/.local/share/bloodtrail (--strip-components=1), make bloodtrail and btfetch executable, and symlink them into ~/.local/bin.
+4. Link ~/.local/share/bloodtrail/skills/bloodtrail into any installed agent skills directory (~/.claude/skills, ~/.gemini/config/skills, or ~/.agents/skills).
+5. Check whether ~/.local/bin is on PATH and tell me if I should add it to my shell profile.
+6. Run a quick smoke test with bloodtrail --help, btfetch --help, and a two-line temp diff with bloodtrail --format story, then clean up the temp files.
+7. Check whether BLOODTRAIL_GRAFANA_URL, BLOODTRAIL_LOKI_UID, BLOODTRAIL_GRAFANA_TOKEN, or LOKI_ADDR are set without printing any secret values, and tell me what env vars I still need to export for live Loki fetches.
+```
+
 ## Diff baseline and incident logs
 
 Print the terminal story card for a human check.
