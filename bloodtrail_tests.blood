@@ -671,3 +671,34 @@ test "top limit preserves earliest anomaly and reports cut count" {
     assert card.contains("CHANGED FIRST  deploy: rolled out api v2")
     assert card.contains("cut by --top")
 }
+
+test "wasm bridge runs cli against virtual files with byte-identical output" {
+    let base = "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n"
+    let inc = "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n"
+    let req = WasmRequest {
+        args: ["--format", "story", "-b", "/tmp/w/base.ndjson", "-i", "/tmp/w/inc.ndjson"],
+        files: [
+            WasmFile { path: "/tmp/w/base.ndjson", content: base },
+            WasmFile { path: "/tmp/w/inc.ndjson", content: inc },
+        ],
+        env: [],
+        is_tty: false,
+    }
+    let req_bytes = std.bytes.of_str(std.json.encode(req))
+    let small: Vec<u8> = [0u8, 0u8]
+    let need = bloodtrail_wasm_exec(req_bytes.view_of(), mut small.view_of_mut())
+    assert need < 0i64
+
+    let cap = (-need).to_u64()
+    let buf: Vec<u8> = []
+    for _i in 0u64..cap {
+        buf.push(0u8)
+    }
+    let written = bloodtrail_wasm_exec(req_bytes.view_of(), mut buf.view_of_mut())
+    assert written == -need
+    let resp_str = std.text.from_utf8_slice(buf.view_of())?
+    let resp = std.json.decode<WasmResponse>(resp_str)?
+    assert resp.exit_code == 0u8
+    assert resp.stdout.contains("CHANGED FIRST  api: boom")
+    assert resp.stderr.is_empty()
+}

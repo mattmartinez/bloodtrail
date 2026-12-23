@@ -1,5 +1,6 @@
 .blood/
 /bloodtrail
+/bloodtrail.wasm
 bench/corpus/
 bench/public/
 bench/results/

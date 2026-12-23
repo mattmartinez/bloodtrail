@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const FILE_FLAGS = new Set(["-b", "--baseline", "-i", "--incident", "-r", "--receipts", "-c", "--claims"]);
+const COLOR_ENV_KEYS = ["NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "CLICOLOR", "TERM"];
+
+function findWasmPath() {
+  const realDir = path.dirname(fs.realpathSync(__filename));
+  const candidates = [
+    process.env.BLOODTRAIL_WASM,
+    path.resolve(realDir, "bloodtrail.wasm"),
+    path.resolve(realDir, "..", "bloodtrail.wasm"),
+    path.join(os.homedir(), ".local", "share", "bloodtrail", "bloodtrail.wasm"),
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function collectInputFiles(args) {
+  const seen = new Set();
+  const files = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (FILE_FLAGS.has(a) && i + 1 < args.length) {
+      const fp = args[i + 1];
+      if (!seen.has(fp)) {
+        seen.add(fp);
+        if (fs.existsSync(fp)) {
+          files.push({ path: fp, content: fs.readFileSync(fp, "utf8") });
+        }
+      }
+      i++;
+    }
+  }
+  return files;
+}
+
+function collectEnv() {
+  const out = [];
+  for (const key of COLOR_ENV_KEYS) {
+    if (typeof process.env[key] === "string") {
+      out.push({ key, value: process.env[key] });
+    }
+  }
+  return out;
+}
+
+async function main() {
+  const wasmPath = findWasmPath();
+  if (!wasmPath) {
+    process.stderr.write(
+      "bloodtrail: bloodtrail.wasm not found (set BLOODTRAIL_WASM or place it in ~/.local/share/bloodtrail/bloodtrail.wasm)\n"
+    );
+    process.exit(1);
+  }
+
+  const args = process.argv.slice(2);
+  const req = {
+    args,
+    files: collectInputFiles(args),
+    env: collectEnv(),
+    is_tty: Boolean(process.stdout.isTTY),
+  };
+
+  const mod = await WebAssembly.compile(fs.readFileSync(wasmPath));
+  const inst = await WebAssembly.instantiate(mod, {});
+  const e = inst.exports;
+  if (typeof e.__wasm_call_ctors === "function") e.__wasm_call_ctors();
+
+  const reqBytes = Buffer.from(JSON.stringify(req), "utf8");
+  const reqPtr = e.blood_alloc(reqBytes.length, 16) >>> 0;
+  if (reqPtr === 0) {
+    process.stderr.write("bloodtrail: WASM allocation failed for request\n");
+    process.exit(1);
+  }
+  new Uint8Array(e.memory.buffer, reqPtr, reqBytes.length).set(reqBytes);
+
+  let outCap = 2 * 1024 * 1024;
+  let outPtr = e.blood_alloc(outCap, 16) >>> 0;
+  if (outPtr === 0) {
+    e.blood_free(reqPtr, reqBytes.length);
+    process.stderr.write("bloodtrail: WASM allocation failed for output\n");
+    process.exit(1);
+  }
+
+  let resLen = Number(e.bloodtrail_wasm_exec(reqPtr, reqBytes.length, outPtr, outCap));
+  if (resLen < 0) {
+    e.blood_free(outPtr, outCap);
+    outCap = -resLen;
+    outPtr = e.blood_alloc(outCap, 16) >>> 0;
+    if (outPtr === 0) {
+      e.blood_free(reqPtr, reqBytes.length);
+      process.stderr.write("bloodtrail: WASM allocation failed for resized output\n");
+      process.exit(1);
+    }
+    resLen = Number(e.bloodtrail_wasm_exec(reqPtr, reqBytes.length, outPtr, outCap));
+  }
+
+  const respStr = Buffer.from(e.memory.buffer, outPtr, resLen).toString("utf8");
+  e.blood_free(reqPtr, reqBytes.length);
+  e.blood_free(outPtr, outCap);
+
+  const resp = JSON.parse(respStr);
+  if (resp.stdout) process.stdout.write(resp.stdout);
+  if (resp.stderr) process.stderr.write(resp.stderr);
+  process.exit(resp.exit_code);
+}
+
+main().catch((err) => {
+  process.stderr.write(`bloodtrail: ${err.message}\n`);
+  process.exit(1);
+});

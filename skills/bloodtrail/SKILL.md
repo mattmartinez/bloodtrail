@@ -2,25 +2,43 @@
 name: bloodtrail
 description: >-
   Diff baseline and incident log exports with bloodtrail when investigating
-  outages, errors, regressions, or Grafana, Loki, or journald logs.
+  service alerts, outages, deploy regressions, or Grafana, Loki, or journald logs.
 ---
 
 # Bloodtrail incident triage
 
-Use `bloodtrail` alongside raw log inspection whenever you compare a healthy baseline log file against an incident log file.
+Use `bloodtrail` alongside raw log inspection for noisy services, deploy regressions, and multi-service cascades where ordering matters.
 
-## Procedure
+## When to skip bloodtrail
 
-1. Run both JSON receipts and the story card in one command using identical flags.
+- Pod crash or OOM, use `kubectl describe` and `kubectl logs --previous`.
+- Alert already names the exact error, query Grafana MCP directly.
+- Latency, saturation, or slow CI builds, check metrics or `gh` job timings instead.
+
+## Live Loki alerts
+
+When the user names a service without local files, fetch equal-length windows and run `bloodtrail` via [btfetch](./scripts/btfetch).
+
+```sh
+	btfetch <service> --at <alert-time> [--ns <namespace>] [--before-deploy <time>] [--with <neighbor>]
+```
+
+Ask once for the alert time if the user did not supply one. `btfetch` uses `BLOODTRAIL_GRAFANA_URL` + `BLOODTRAIL_LOKI_UID` + `BLOODTRAIL_GRAFANA_TOKEN` (or `LOKI_ADDR`), counts lines before pulling, passes explicit `--baseline-secs` and `--incident-secs`, and prints the story card plus temp file paths.
+
+## Local log files
+
+When baseline and incident files already exist on disk, run both JSON receipts and the story card in one command using identical flags.
 
 ```sh
 	out=$(mktemp) && bloodtrail --compact -b <baseline> -i <incident> > "$out" && echo "receipts=$out" && bloodtrail --format story -b <baseline> -i <incident>
 ```
 
-2. Read the receipts file for counts, timestamps, service volumes, mismatches, and 1-indexed line pointers.
-3. Inspect raw log lines (`sed -n '<start>,<end>p' <incident>`) for the main error stack, key omitted receipts, or fields hidden in stable logs. Never rely on receipts alone. If some requests still succeed after the change, count what separates them from the failures.
-4. Treat matching totals as suggestive. Check trace IDs, request IDs, or adjacent line order before claiming a request-level link, and state the time window for any count you report.
-5. Run `bloodtrail check --receipts "$out" --claims <claims.json>` when asked to verify structured claims. Never call output "verified" or "root cause".
+## Procedure
+
+1. Read `receipts.json` for counts, timestamps, service volumes, mismatches, and 1-indexed line pointers.
+2. Inspect raw log lines (`sed -n '<start>,<end>p' <incident>`) for the main error stack, key omitted receipts, or fields hidden in stable logs. Never rely on receipts alone. If some requests still succeed after the change, count what separates them from the failures.
+3. Treat matching totals as suggestive. Check trace IDs, request IDs, or adjacent line order before claiming a request-level link, and state the time window for any count you report.
+4. Run `bloodtrail check --receipts <receipts.json> --claims <claims.json>` when asked to verify structured claims. Never call output "verified" or "root cause".
 
 ## Response format
 

@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Fetch equal-length Loki baseline and incident log windows and run bloodtrail."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+
+NS_PER_SEC = 1_000_000_000
+BATCH_LIMIT = 5000
+MIN_WINDOW_SECS = 300
+
+
+def parse_time_arg(raw: str, now_utc: dt.datetime) -> dt.datetime:
+    s = raw.strip()
+    if s.lower() == "now":
+        return now_utc
+    rel = re.fullmatch(r"-(\d+)([smhd])", s.lower())
+    if rel:
+        val = int(rel.group(1))
+        unit = rel.group(2)
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        return now_utc - dt.timedelta(seconds=val * mult)
+    if re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", s):
+        local_now = now_utc.astimezone()
+        parts = [int(p) for p in s.split(":")]
+        sec = parts[2] if len(parts) == 3 else 0
+        cand = local_now.replace(hour=parts[0], minute=parts[1], second=sec, microsecond=0)
+        if cand > local_now + dt.timedelta(minutes=5):
+            cand -= dt.timedelta(days=1)
+        return cand.astimezone(dt.timezone.utc)
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    parsed = dt.datetime.fromisoformat(iso)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=now_utc.astimezone().tzinfo)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def fmt_rfc3339(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def to_ns(ts: dt.datetime) -> int:
+    return int(ts.timestamp() * NS_PER_SEC)
+
+
+def escape_logql_val(v: str) -> str:
+    return v.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_queries(
+    service: str,
+    service_label: str,
+    ns: str,
+    ns_label: str,
+    extra_services: list[str],
+) -> list[str]:
+    ns_part = f'{ns_label}="{escape_logql_val(ns)}", ' if ns else ""
+    targets = [service] + [s for s in extra_services if s and s != service]
+    queries = [f'{{{ns_part}{service_label}="{escape_logql_val(svc)}"}}' for svc in targets]
+    if ns:
+        excl = "|".join(re.escape(s) for s in targets)
+        queries.append(
+            f'{{{ns_label}="{escape_logql_val(ns)}", {service_label}!~"{excl}"}} |~ "(?i)(error|err|warn|fatal|panic|exception|traceback|unavailable|timeout)"'
+        )
+    return queries
+
+
+def resolve_loki_endpoint(args: argparse.Namespace) -> tuple[str, dict[str, str]]:
+    headers = {"Accept": "application/json"}
+    grafana_url = (args.grafana_url or os.environ.get("BLOODTRAIL_GRAFANA_URL") or os.environ.get("GRAFANA_URL") or "").rstrip("/")
+    loki_uid = (args.loki_uid or os.environ.get("BLOODTRAIL_LOKI_UID") or os.environ.get("LOKI_UID") or "").strip()
+    token = (
+        os.environ.get("BLOODTRAIL_GRAFANA_TOKEN")
+        or os.environ.get("GRAFANA_TOKEN")
+        or os.environ.get("GRAFANA_API_KEY")
+        or ""
+    ).strip()
+
+    if grafana_url and loki_uid:
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        org_id = (os.environ.get("LOKI_ORG_ID") or "").strip()
+        if org_id:
+            headers["X-Scope-OrgID"] = org_id
+        return f"{grafana_url}/api/datasources/proxy/uid/{urllib.parse.quote(loki_uid, safe='')}", headers
+
+    loki_addr = (args.loki_addr or os.environ.get("LOKI_ADDR") or "").rstrip("/")
+    if loki_addr:
+        bearer = (os.environ.get("LOKI_BEARER_TOKEN") or token).strip()
+        if bearer:
+            headers["Authorization"] = f"Bearer {bearer}"
+        org_id = (os.environ.get("LOKI_ORG_ID") or "").strip()
+        if org_id:
+            headers["X-Scope-OrgID"] = org_id
+        return loki_addr, headers
+
+    raise RuntimeError(
+        "Loki endpoint not configured. Set BLOODTRAIL_GRAFANA_URL + BLOODTRAIL_LOKI_UID (+ BLOODTRAIL_GRAFANA_TOKEN), or LOKI_ADDR."
+    )
+
+
+def loki_get_json(base_url: str, path: str, params: dict[str, str], headers: dict[str, str], timeout_s: int = 30) -> dict:
+    qs = urllib.parse.urlencode(params)
+    url = f"{base_url}{path}?{qs}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"Loki HTTP {exc.code} on {path}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Loki request failed on {path}: {exc.reason}") from exc
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Loki returned invalid JSON on {path}: {body[:200]}") from exc
+    if data.get("status") != "success":
+        raise RuntimeError(f"Loki query failed on {path}: {data}")
+    return data
+
+
+def count_window_lines(base_url: str, headers: dict[str, str], queries: list[str], start_ns: int, end_ns: int) -> int:
+    dur_s = max(1, (end_ns - start_ns) // NS_PER_SEC)
+    total = 0
+    for q in queries:
+        metric_q = f"sum(count_over_time(({q})[{dur_s}s]))"
+        data = loki_get_json(
+            base_url,
+            "/loki/api/v1/query",
+            {"query": metric_q, "time": str(end_ns)},
+            headers,
+        )
+        for item in data.get("data", {}).get("result", []):
+            val = item.get("value", [None, "0"])
+            if len(val) >= 2:
+                total += int(float(val[1]))
+    return total
+
+
+def fetch_window_records(
+    base_url: str,
+    headers: dict[str, str],
+    queries: list[str],
+    start_ns: int,
+    end_ns: int,
+    service_label: str,
+) -> list[tuple[int, dict]]:
+    records: list[tuple[int, dict]] = []
+    seen_keys: set[tuple[int, str, str]] = set()
+    for q in queries:
+        cursor = start_ns
+        while cursor < end_ns:
+            data = loki_get_json(
+                base_url,
+                "/loki/api/v1/query_range",
+                {
+                    "query": q,
+                    "start": str(cursor),
+                    "end": str(end_ns),
+                    "limit": str(BATCH_LIMIT),
+                    "direction": "forward",
+                },
+                headers,
+            )
+            streams = data.get("data", {}).get("result", [])
+            batch_count = 0
+            max_ts = cursor
+            for stream in streams:
+                labels = dict(stream.get("stream") or {})
+                if "service" not in labels and service_label in labels:
+                    labels["service"] = labels[service_label]
+                svc = labels.get("service", "")
+                for pair in stream.get("values") or []:
+                    if len(pair) < 2:
+                        continue
+                    ts_ns = int(pair[0])
+                    line = str(pair[1])
+                    batch_count += 1
+                    if ts_ns > max_ts:
+                        max_ts = ts_ns
+                    dedupe = (ts_ns, svc, line)
+                    if dedupe in seen_keys:
+                        continue
+                    seen_keys.add(dedupe)
+                    records.append((ts_ns, {"ts": str(ts_ns), "labels": labels, "line": line}))
+            if batch_count < BATCH_LIMIT:
+                break
+            if max_ts < cursor:
+                break
+            cursor = max_ts + 1
+    records.sort(key=lambda item: item[0])
+    return records
+
+
+def write_ndjson(path: str, records: list[tuple[int, dict]]) -> int:
+    with open(path, "w", encoding="utf-8") as f:
+        for _, rec in records:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    return len(records)
+
+
+def resolve_bloodtrail_cmd(explicit_bin: str) -> list[str]:
+    if explicit_bin:
+        return [explicit_bin]
+    on_path = shutil.which("bloodtrail")
+    if on_path:
+        return [on_path]
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    native = os.path.join(repo_root, "bloodtrail")
+    if os.path.isfile(native) and os.access(native, os.X_OK):
+        return [native]
+    wasm_wrapper = os.path.join(repo_root, "bin", "bloodtrail-wasm")
+    if os.path.isfile(wasm_wrapper):
+        node = shutil.which("node")
+        if node:
+            return [node, wasm_wrapper]
+    raise RuntimeError("bloodtrail executable not found on PATH or in repository")
+
+
+def compute_windows(
+    alert_utc: dt.datetime,
+    now_utc: dt.datetime,
+    window_mins: int,
+    before_deploy_utc: dt.datetime | None,
+    include_yesterday: bool,
+) -> tuple[tuple[dt.datetime, dt.datetime], list[tuple[str, dt.datetime, dt.datetime]]]:
+    lead_in = dt.timedelta(minutes=5)
+    inc_start = alert_utc - lead_in
+    desired_end = inc_start + dt.timedelta(minutes=window_mins)
+    inc_end = min(desired_end, now_utc)
+    if inc_end <= inc_start:
+        inc_end = inc_start + dt.timedelta(seconds=MIN_WINDOW_SECS)
+    dur = inc_end - inc_start
+
+    baselines: list[tuple[str, dt.datetime, dt.datetime]] = []
+    if before_deploy_utc is not None:
+        b0_end = before_deploy_utc - dt.timedelta(minutes=5)
+        baselines.append(("pre_deploy", b0_end - dur, b0_end))
+    else:
+        b0_end = alert_utc - dt.timedelta(minutes=15)
+        baselines.append(("pre_alert", b0_end - dur, b0_end))
+
+    if include_yesterday:
+        baselines.append(("yesterday", inc_start - dt.timedelta(days=1), inc_end - dt.timedelta(days=1)))
+    return (inc_start, inc_end), baselines
+
+
+def run_btfetch(args: argparse.Namespace) -> int:
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    alert_utc = parse_time_arg(args.at, now_utc)
+    before_deploy_utc = parse_time_arg(args.before_deploy, now_utc) if args.before_deploy else None
+
+    base_url, headers = resolve_loki_endpoint(args)
+    service_label = args.service_label or os.environ.get("BLOODTRAIL_SERVICE_LABEL") or "service_name"
+    ns_label = args.ns_label or os.environ.get("BLOODTRAIL_NS_LABEL") or "namespace"
+    queries = build_queries(args.service, service_label, args.ns or "", ns_label, args.with_services or [])
+
+    (inc_start, inc_end), baselines = compute_windows(
+        alert_utc,
+        now_utc,
+        args.window,
+        before_deploy_utc,
+        not args.no_yesterday,
+    )
+
+    inc_secs = int((inc_end - inc_start).total_seconds())
+    if not args.skip_count_check:
+        while inc_secs > MIN_WINDOW_SECS:
+            est = count_window_lines(base_url, headers, queries, to_ns(inc_start), to_ns(inc_end))
+            if est <= args.max_lines:
+                break
+            new_secs = max(MIN_WINDOW_SECS, inc_secs // 2)
+            inc_end = inc_start + dt.timedelta(seconds=new_secs)
+            new_dur = dt.timedelta(seconds=new_secs)
+            baselines = [(label, b_end - new_dur, b_end) for (label, _, b_end) in baselines]
+            inc_secs = new_secs
+
+    work = tempfile.mkdtemp(prefix="bloodtrail_")
+    os.chmod(work, 0o700)
+
+    inc_path = os.path.join(work, "inc.ndjson")
+    inc_records = fetch_window_records(base_url, headers, queries, to_ns(inc_start), to_ns(inc_end), service_label)
+    inc_count = write_ndjson(inc_path, inc_records)
+
+    base_paths: list[str] = []
+    base_meta: list[dict] = []
+    for idx, (label, b_start, b_end) in enumerate(baselines):
+        bp = os.path.join(work, f"base_{idx}_{label}.ndjson")
+        recs = fetch_window_records(base_url, headers, queries, to_ns(b_start), to_ns(b_end), service_label)
+        cnt = write_ndjson(bp, recs)
+        base_paths.append(bp)
+        base_meta.append(
+            {
+                "label": label,
+                "path": bp,
+                "start": fmt_rfc3339(b_start),
+                "end": fmt_rfc3339(b_end),
+                "lines": cnt,
+            }
+        )
+
+    meta = {
+        "service": args.service,
+        "namespace": args.ns or "",
+        "service_label": service_label,
+        "queries": queries,
+        "window_secs": inc_secs,
+        "incident": {
+            "path": inc_path,
+            "start": fmt_rfc3339(inc_start),
+            "end": fmt_rfc3339(inc_end),
+            "lines": inc_count,
+        },
+        "baselines": base_meta,
+    }
+    meta_path = os.path.join(work, "meta.json")
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+        f.write("\n")
+
+    bt_cmd = resolve_bloodtrail_cmd(args.bloodtrail_bin or "")
+    common_flags: list[str] = []
+    for bp in base_paths:
+        common_flags.extend(["-b", bp])
+    common_flags.extend(
+        [
+            "-i",
+            inc_path,
+            "--baseline-secs",
+            str(inc_secs),
+            "--incident-secs",
+            str(inc_secs),
+            "--top",
+            str(args.top),
+        ]
+    )
+
+    receipts_path = os.path.join(work, "receipts.json")
+    json_proc = subprocess.run(bt_cmd + ["--compact"] + common_flags, capture_output=True, text=True)
+    if json_proc.returncode != 0:
+        sys.stderr.write(json_proc.stderr)
+        return json_proc.returncode
+    with open(receipts_path, "w", encoding="utf-8") as f:
+        f.write(json_proc.stdout)
+
+    story_proc = subprocess.run(bt_cmd + ["--format", "story"] + common_flags, capture_output=True, text=True)
+    if story_proc.returncode != 0:
+        sys.stderr.write(story_proc.stderr)
+        return story_proc.returncode
+
+    print(f"workdir={work}")
+    print(f"receipts={receipts_path}")
+    print(f"incident={inc_path}")
+    for bm in base_meta:
+        print(f"baseline_{bm['label']}={bm['path']}")
+    print(f"meta={meta_path}")
+    print()
+    sys.stdout.write(story_proc.stdout)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Fetch equal-length Loki windows and run bloodtrail")
+    ap.add_argument("service", help="Target service name")
+    ap.add_argument("--at", default="now", help="Alert time (RFC3339, local HH:MM, -15m, or now)")
+    ap.add_argument("--window", type=int, default=30, help="Window length in minutes (default: 30)")
+    ap.add_argument("--before-deploy", default="", help="Rollout time; replaces pre-alert baseline with window ending 5m before deploy")
+    ap.add_argument("--no-yesterday", action="store_true", help="Skip the 24h-earlier baseline")
+    ap.add_argument("--ns", default="", help="Kubernetes namespace (also pulls warn/error lines from sibling services)")
+    ap.add_argument("--with", dest="with_services", action="append", default=[], help="Extra service to include in full (repeatable)")
+    ap.add_argument("--service-label", default="", help="Loki label for service name (default: BLOODTRAIL_SERVICE_LABEL or service_name)")
+    ap.add_argument("--ns-label", default="", help="Loki label for namespace (default: BLOODTRAIL_NS_LABEL or namespace)")
+    ap.add_argument("--grafana-url", default="", help="Grafana base URL (overrides BLOODTRAIL_GRAFANA_URL)")
+    ap.add_argument("--loki-uid", default="", help="Grafana Loki datasource UID (overrides BLOODTRAIL_LOKI_UID)")
+    ap.add_argument("--loki-addr", default="", help="Direct Loki base URL (overrides LOKI_ADDR)")
+    ap.add_argument("--max-lines", type=int, default=40000, help="Shorten window when incident exceeds this line count (default: 40000)")
+    ap.add_argument("--skip-count-check", action="store_true", help="Skip pre-flight count_over_time line count query")
+    ap.add_argument("--top", type=int, default=40, help="Pass --top to bloodtrail (default: 40)")
+    ap.add_argument("--bloodtrail-bin", default="", help="Explicit path to bloodtrail binary or wrapper")
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
+    args = ap.parse_args()
+    try:
+        rc = run_btfetch(args)
+    except RuntimeError as exc:
+        sys.stderr.write(f"btfetch: {exc}\n")
+        sys.exit(1)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()

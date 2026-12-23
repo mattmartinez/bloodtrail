@@ -34,6 +34,23 @@ blood check --all-errors
 blood test
 blood --json lint | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d['count'] == 0 else 1)"
 blood build --release -o ./bloodtrail
+blood build bloodtrail --release --target wasm32-unknown-unknown --emit cdylib -o ./bloodtrail.wasm
+```
+
+Building `bloodtrail.wasm` requires `wasm-ld` from `lld` (or `BLOOD_WASM_LD` pointed at an existing `wasm-ld`).
+
+### Prebuilt releases and Intel macOS
+
+Tagged [GitHub Releases](https://github.com/mattmartinez/bloodtrail/releases) publish `linux-x86_64`, `linux-arm64`, `macos-arm64`, and `wasm-portable` tarballs with `SHA256SUMS.txt`. Each tarball includes the `bloodtrail` entrypoint, `btfetch`, and `skills/bloodtrail/SKILL.md`.
+
+Hosts without a native Blood toolchain, such as Intel macOS, use the `wasm-portable` tarball with Node.js (no extra WebAssembly runtime required).
+
+```sh
+	mkdir -p ~/.local/share/bloodtrail ~/.local/bin ~/.claude/skills
+	tar -xzf bloodtrail-v0.1.0-wasm-portable.tar.gz --strip-components=1 -C ~/.local/share/bloodtrail
+	ln -sf ~/.local/share/bloodtrail/bloodtrail ~/.local/bin/bloodtrail
+	ln -sf ~/.local/share/bloodtrail/skills/bloodtrail/scripts/btfetch ~/.local/bin/btfetch
+	ln -sfn ~/.local/share/bloodtrail/skills/bloodtrail ~/.claude/skills/bloodtrail
 ```
 
 ## Diff baseline and incident logs
@@ -59,9 +76,19 @@ Print JSON receipts for a coding agent or script.
 
 Store private or work log exports in `local-logs/` or `private-logs/`. [`.gitignore`](.gitignore) excludes both directories and all `*.ndjson`, `*.jsonl`, `receipts*.json`, and `claims*.json` files.
 
-### Agent skill
+### Agent skill and Loki fetch helper
 
-Link [`skills/bloodtrail/SKILL.md`](skills/bloodtrail/SKILL.md) into your coding agent's global skills directory so it runs `bloodtrail`, checks raw lines, and places the verbatim `--format story` card above a short triage summary.
+Link [`skills/bloodtrail`](skills/bloodtrail) into `~/.claude/skills/bloodtrail` or `~/.gemini/config/skills/bloodtrail`. The skill routes noisy service alerts, deploy regressions, and multi-service cascades through [`btfetch`](skills/bloodtrail/scripts/btfetch), while leaving pod crashes, known errors, and latency checks to `kubectl`, Grafana MCP, or metrics.
+
+Set Grafana datasource proxy variables (or `LOKI_ADDR`) to let `btfetch` pull equal-length incident and baseline windows and run `bloodtrail` with explicit `--baseline-secs` and `--incident-secs`.
+
+```sh
+	export BLOODTRAIL_GRAFANA_URL="https://grafana.example.com"
+	export BLOODTRAIL_LOKI_UID="loki-prod"
+	export BLOODTRAIL_GRAFANA_TOKEN="glsa_..."
+	export BLOODTRAIL_SERVICE_LABEL="service_name"
+	btfetch payments --at 14:05 --ns prod
+```
 
 ### Diff flags
 

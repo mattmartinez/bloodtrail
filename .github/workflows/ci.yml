@@ -35,12 +35,15 @@ jobs:
           blood test
           blood --json lint | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d, indent=2)); sys.exit(0 if d['count'] == 0 else 1)"
 
-      - name: Build release binary
+      - name: Build release binary and WebAssembly module
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lld
           blood build --release -o ./bloodtrail
-          ls -lh ./bloodtrail
+          blood build bloodtrail --release --target wasm32-unknown-unknown --emit cdylib -o ./bloodtrail.wasm
+          ls -lh ./bloodtrail ./bloodtrail.wasm
 
-      - name: Smoke test CLI and citation checker
+      - name: Smoke test CLI, WASM parity, citation checker, and btfetch
         run: |
           set -euo pipefail
           python3 bench/generate_corpus.py
@@ -48,6 +51,11 @@ jobs:
             --baseline bench/corpus/01_pool_exhaustion/base.ndjson \
             --incident bench/corpus/01_pool_exhaustion/inc.ndjson \
             > /tmp/receipts.json
+          node bin/bloodtrail-wasm \
+            --baseline bench/corpus/01_pool_exhaustion/base.ndjson \
+            --incident bench/corpus/01_pool_exhaustion/inc.ndjson \
+            > /tmp/receipts_wasm.json
+          diff -u /tmp/receipts.json /tmp/receipts_wasm.json
           cat > /tmp/claims.json <<'EOF'
           {
             "hypotheses": [
@@ -67,3 +75,12 @@ jobs:
           }
           EOF
           ./bloodtrail check --receipts /tmp/receipts.json --claims /tmp/claims.json
+          python3 -m unittest skills/bloodtrail/scripts/test_btfetch.py
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: bloodtrail-artifacts
+          path: |
+            ./bloodtrail
+            ./bloodtrail.wasm

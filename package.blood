@@ -2,4 +2,5 @@ Package {
     name: "bloodtrail"
     version: "0.1.0"
     entry: "bloodtrail.main"
+    ffi: Ffi { symbols: ["bloodtrail_wasm_exec"] }
 }
