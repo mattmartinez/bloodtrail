@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fetch equal-length Loki baseline and incident log windows and run bloodtrail."""
 
+from __future__ import annotations
+
 import argparse
 import datetime as dt
 import json

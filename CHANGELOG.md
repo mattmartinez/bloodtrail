@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.1
+
+### Fixes
+
+- Add `from __future__ import annotations` to `btfetch` so it runs on stock macOS `/usr/bin/python3` (Python 3.9).
+- Add an agent install prompt section to `README.md`.
+- Emit plain-text changelog notes from `CHANGELOG.md` with a `git log` fallback in GitHub Releases.
+
 ## v0.1.0
 
 Initial release of `bloodtrail`, an offline baseline and incident log differ and citation checker written in Blood 0.0.20.
