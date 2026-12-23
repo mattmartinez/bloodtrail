@@ -79,21 +79,11 @@ priv fn table_bucket_color(bucket: str) -> str {
 }
 
 priv struct StoryBeat {
-    pub start_ns: Option<i64>,
-    pub end_ns: Option<i64>,
-    pub service: str,
-    pub bucket: str,
-    pub level: str,
+    pub lead: ReceiptGroup,
+    pub lead_ns: Option<i64>,
+    pub related_ids: Vec<str>,
     pub max_score: f64,
-    pub primary_count: u64,
-    pub base_count: u64,
-    pub first_line: u64,
-    pub headline: str,
-    pub end_headline: str,
-    pub ids: Vec<str>,
-    pub still_active: bool,
     pub is_one_off_burst: bool,
-    pub silence_caveat: str,
 }
 
 priv fn pad_right(s: str, width: u64) -> str {
@@ -128,12 +118,94 @@ priv fn fmt_ratio(r: Option<f64>) -> str {
     }
 }
 
+priv fn next_char_boundary(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn find_substr(hay: str, needle: str) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 || nn > hn { return .None }
+    let limit = hn - nn + 1u64
+    for i in 0u64..limit {
+        let matched = for j in 0u64..nn {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
 priv fn trunc_line(s: str, max_len: u64) -> str {
     if s.len() <= max_len { return s.clone() }
+    if max_len <= 3u64 {
+        let cut = s.floor_char_boundary(max_len)
+        return s[0..cut].clone()
+    }
     let cut = s.floor_char_boundary(max_len - 3u64)
     let out = s[0..cut].clone()
     out.push("...")
     out
+}
+
+priv fn trunc_middle_raw(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len < 9u64 { return trunc_line(s, max_len) }
+    let avail = max_len - 3u64
+    let head_len = (avail * 55u64) / 100u64
+    let tail_len = avail - head_len
+    let h_end = s.floor_char_boundary(head_len)
+    let t_start = next_char_boundary(s, s.len() - tail_len)
+    "${s[0..h_end]}...${s[t_start..s.len()]}"
+}
+
+priv fn trunc_smart(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    if max_len >= 24u64 {
+        if find_substr(s, "code = ") is .Some(pos) {
+            if pos > 10u64 {
+                let head_cap = if max_len / 4u64 < 16u64 { max_len / 4u64 } else { 16u64 }
+                let h_end = s.floor_char_boundary(head_cap)
+                let head = s[0..h_end].trim()
+                let tail_raw = s[pos..s.len()].clone()
+                if head.len() + 3u64 < max_len {
+                    let rem = max_len - head.len() - 3u64
+                    let tail = trunc_middle_raw(tail_raw, rem)
+                    return "$head...$tail"
+                }
+            }
+        }
+    }
+    trunc_middle_raw(s, max_len)
+}
+
+priv fn fmt_dur_secs(secs_in: i64) -> str {
+    let secs = if secs_in < 0i64 { 0i64 } else { secs_in }
+    if secs < 60i64 {
+        return "${secs}s"
+    }
+    if secs < 3600i64 {
+        let mins = secs / 60i64
+        let rem = secs % 60i64
+        if rem < 10i64 {
+            return "${mins}m0${rem}s"
+        }
+        return "${mins}m${rem}s"
+    }
+    let hrs = secs / 3600i64
+    let mins = (secs % 3600i64) / 60i64
+    if mins < 10i64 {
+        return "${hrs}h0${mins}m"
+    }
+    "${hrs}h${mins}m"
 }
 
 priv fn short_ts(ts: str) -> str {
@@ -159,14 +231,11 @@ priv fn fmt_offset(win_start: Option<i64>, ev_ns: Option<i64>) -> str {
     }
 }
 
-priv fn fmt_id_list(ids: [str]) -> str {
-    if ids.is_empty() { return "-" }
-    if ids.len() == 1u64 { return ids[0u64].clone() }
-    if ids.len() == 2u64 { return "${ids[0u64]}, ${ids[1u64]}" }
-    "${ids[0u64]}..${ids[ids.len() - 1u64]}"
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
 }
 
-priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+priv fn abs_diff_i64(a: i64, b: i64) -> i64 {
     if a >= b { a - b } else { b - a }
 }
 
@@ -199,19 +268,28 @@ priv fn template_prefers(candidate: ReceiptGroup, current_level: str, current_he
 }
 
 priv fn can_fold_into_beat(beat: StoryBeat, g: ReceiptGroup, g_ns: Option<i64>) -> bool {
-    if beat.service != g.service || beat.bucket != g.bucket {
+    if beat.lead.service != g.service || beat.lead.bucket != g.bucket {
         return false
     }
-    if beat.bucket == "quiet" && beat.silence_caveat == g.silence_caveat {
-        return true
+    if beat.lead.bucket == "quiet" && beat.lead.silence_caveat == g.silence_caveat {
+        if beat.lead_ns is .None && g_ns is .None {
+            return true
+        }
+        if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
+            return abs_diff_i64(b0, gt) <= 30_000_000_000i64
+        }
+        return false
     }
-    if beat.primary_count > 1u64 && g.inc_count > 1u64 && counts_close(beat.primary_count, g.inc_count) {
-        if abs_diff_u64(beat.first_line, g.event_line) <= 5u64 {
+    if beat.lead.inc_count > 1u64 && g.inc_count > 1u64 && counts_close(beat.lead.inc_count, g.inc_count) {
+        if abs_diff_u64(beat.lead.event_line, g.event_line) <= 5u64 {
+            if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
+                return abs_diff_i64(b0, gt) <= 5_000_000_000i64
+            }
             return true
         }
     }
     if beat.is_one_off_burst && g.bucket == "new" && g.inc_count <= 2u64 && level_priority(g.level) <= 1u64 {
-        if beat.start_ns is .Some(b0) && g_ns is .Some(gt) {
+        if beat.lead_ns is .Some(b0) && g_ns is .Some(gt) {
             if gt >= b0 && (gt - b0) <= 10_000_000_000i64 {
                 return true
             }
@@ -223,60 +301,97 @@ priv fn can_fold_into_beat(beat: StoryBeat, g: ReceiptGroup, g_ns: Option<i64>) 
 priv fn cmp_beats_by_importance(a: StoryBeat, b: StoryBeat) -> Ordering {
     if a.max_score > b.max_score { return Ordering.Less }
     if a.max_score < b.max_score { return Ordering.Greater }
-    if a.primary_count > b.primary_count { return Ordering.Less }
-    if a.primary_count < b.primary_count { return Ordering.Greater }
+    if a.lead.inc_count > b.lead.inc_count { return Ordering.Less }
+    if a.lead.inc_count < b.lead.inc_count { return Ordering.Greater }
     Ordering.Equal
 }
 
 priv fn cmp_beats_by_time(a: StoryBeat, b: StoryBeat) -> Ordering {
-    match a.start_ns {
-        .None => match b.start_ns {
+    match a.lead_ns {
+        .None => match b.lead_ns {
             .None => Ordering.Equal
             .Some(_) => Ordering.Greater
         }
-        .Some(at) => match b.start_ns {
+        .Some(at) => match b.lead_ns {
             .None => Ordering.Less
             .Some(bt) => {
                 if at < bt { Ordering.Less }
                 else if at > bt { Ordering.Greater }
-                else if a.first_line < b.first_line { Ordering.Less }
-                else if a.first_line > b.first_line { Ordering.Greater }
+                else if a.lead.event_line < b.lead.event_line { Ordering.Less }
+                else if a.lead.event_line > b.lead.event_line { Ordering.Greater }
                 else { Ordering.Equal }
             }
         }
     }
 }
 
-priv fn format_beat_desc(b: StoryBeat) -> str {
-    if b.bucket == "quiet" {
-        if b.primary_count == 0u64 {
-            return trunc_line("absent (was ${b.base_count}): ${b.headline}", 54u64)
-        }
-        return trunc_line("stopped (${b.base_count}->${b.primary_count}): ${b.headline}", 54u64)
+priv fn fmt_delta_pair(g: ReceiptGroup, windows_differ: bool) -> str {
+    if windows_differ {
+        return "${g.base_rate_per_min}->${g.inc_rate_per_min}/m, ${g.base_count}->${g.inc_count}"
     }
-    if b.is_one_off_burst && b.ids.len() > 1u64 {
-        let span_s: i64 = match b.start_ns {
-            .Some(s0) => match b.end_ns {
-                .Some(s1) => if s1 > s0 { (s1 - s0) / 1_000_000_000i64 } else { 0i64 }
-                .None => 0i64
+    "${g.base_count}->${g.inc_count}"
+}
+
+priv fn format_beat_desc(b: StoryBeat, windows_differ: bool, max_len: u64) -> str {
+    let g = b.lead
+    if g.bucket == "quiet" {
+        let prefix = if g.inc_count == 0u64 {
+            if windows_differ {
+                "absent (was ${g.base_rate_per_min}/m, ${g.base_count}): "
+            } else {
+                "absent (was ${g.base_count}): "
             }
-            .None => 0i64
+        } else {
+            "last seen (${fmt_delta_pair(g, windows_differ)}): "
         }
-        let first_s = trunc_line(b.headline, 24u64)
-        let last_s = trunc_line(b.end_headline, 20u64)
-        if span_s > 0i64 && first_s != last_s {
-            return trunc_line("$first_s .. $last_s (${span_s}s)", 54u64)
+        if prefix.len() + 6u64 >= max_len {
+            return trunc_line("$prefix${g.template}", max_len)
         }
-        return trunc_line("$first_s (${b.ids.len()} lines)", 54u64)
+        let body = trunc_smart(g.template, max_len - prefix.len())
+        return "$prefix$body"
     }
-    if b.bucket == "surged" {
-        return trunc_line("${b.headline} (${b.base_count}->${b.primary_count})", 54u64)
+    if g.bucket == "surged" {
+        let suffix = " (${fmt_delta_pair(g, windows_differ)})"
+        if suffix.len() + 6u64 >= max_len {
+            return trunc_line("${g.template}$suffix", max_len)
+        }
+        let body = trunc_smart(g.template, max_len - suffix.len())
+        return "$body$suffix"
     }
-    trunc_line(b.headline, 54u64)
+    trunc_smart(g.template, max_len)
+}
+
+priv fn format_incident_header(rep: DiffReport, color: bool) -> (str, bool) {
+    let inc_path = "-"
+    let inc_secs: f64 = 0.0f64
+    let base_secs: f64 = 0.0f64
+    for f in rep.files {
+        if f.role == "incident" {
+            inc_path = f.path.clone()
+            inc_secs = f.window_secs
+        } else {
+            base_secs = base_secs + f.window_secs
+        }
+    }
+    let windows_differ = base_secs > 0.0f64 && inc_secs > 0.0f64 &&
+        (base_secs > inc_secs * 1.2f64 || inc_secs > base_secs * 1.2f64)
+    let start_s = short_ts(rep.summary.incident_start_ts)
+    let dur_s = fmt_dur_secs((inc_secs + 0.5f64).to_i64())
+    let base_dur_s = fmt_dur_secs((base_secs + 0.5f64).to_i64())
+    let meta = if start_s == "-" {
+        "(window $dur_s, base $base_dur_s)"
+    } else {
+        "$start_s ($dur_s, base $base_dur_s)"
+    }
+    let hdr = "${paint("INCIDENT", "2", color)}       ${paint(inc_path, "1", color)}  ${paint(meta, "2", color)}\n"
+    (hdr, windows_differ)
 }
 
 pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let out = std.bytes.Bytes.new()
+    let (inc_hdr, windows_differ) = format_incident_header(rep, color)
+    out.push_str(inc_hdr)
+
     let anomalies: Vec<ReceiptGroup> = []
     for g in rep.groups {
         if g.bucket != "stable" {
@@ -288,7 +403,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
         out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
         out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
-        out.push_str("\n${paint("NOT CHECKED    deploys, metrics, traces", "2", color)}\n")
+        out.push_str("\n${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
         return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
     }
 
@@ -298,44 +413,42 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let beats: Vec<StoryBeat> = []
     for g in chrono {
         let g_ns = parse_ts_str(g.event_ts)
-        let merged = for i in 0u64..beats.len() {
-            if can_fold_into_beat(beats[i], g, g_ns) {
-                beats[i].ids.push(g.id.clone())
-                if g.score > beats[i].max_score { beats[i].max_score = g.score }
-                if g.inc_count > beats[i].primary_count { beats[i].primary_count = g.inc_count }
-                if g.still_active_at_end { beats[i].still_active = true }
-                if g_ns is .Some(gt) {
-                    beats[i].end_ns = .Some(gt)
-                }
-                if beats[i].is_one_off_burst {
-                    beats[i].end_headline = g.template.clone()
-                } else if template_prefers(g, beats[i].level, beats[i].headline) {
-                    beats[i].level = g.level.clone()
-                    beats[i].headline = g.template.clone()
-                }
-                break true
+        let merged = false
+        let bi = beats.len()
+        while bi > 0u64 {
+            bi -= 1u64
+            if beats[bi].lead.service != g.service {
+                break
             }
-        } else {
-            false
+            if can_fold_into_beat(beats[bi], g, g_ns) {
+                if g.score > beats[bi].max_score { beats[bi].max_score = g.score }
+                let swap_lead = if beats[bi].lead.bucket == "quiet" {
+                    beats[bi].lead_ns is .None && g.score > beats[bi].lead.score
+                } else if beats[bi].is_one_off_burst {
+                    false
+                } else {
+                    template_prefers(g, beats[bi].lead.level, beats[bi].lead.template)
+                }
+                if swap_lead {
+                    let old_id = beats[bi].lead.id.clone()
+                    beats[bi].related_ids.push(old_id)
+                    beats[bi].lead = g.clone()
+                    beats[bi].lead_ns = g_ns
+                } else {
+                    beats[bi].related_ids.push(g.id.clone())
+                }
+                merged = true
+                break
+            }
         }
         if !merged {
             let one_off = g.bucket == "new" && g.inc_count <= 2u64 && level_priority(g.level) <= 1u64
             beats.push(StoryBeat {
-                start_ns: g_ns,
-                end_ns: g_ns,
-                service: g.service.clone(),
-                bucket: g.bucket.clone(),
-                level: g.level.clone(),
+                lead: g.clone(),
+                lead_ns: g_ns,
+                related_ids: [],
                 max_score: g.score,
-                primary_count: g.inc_count,
-                base_count: g.base_count,
-                first_line: g.event_line,
-                headline: g.template.clone(),
-                end_headline: g.template.clone(),
-                ids: [g.id.clone()],
-                still_active: g.still_active_at_end,
                 is_one_off_burst: one_off,
-                silence_caveat: g.silence_caveat.clone(),
             })
         }
     }
@@ -349,12 +462,18 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
         }
     }
 
-    let first_beat = beats[0u64].clone()
-    let first_label = trunc_line("${first_beat.service}: ${first_beat.headline}", 41u64)
-    let loud_label = if loudest.bucket == "quiet" {
-        "${loudest.service}, quiet (${loudest.base_count}->${loudest.inc_count})"
+    let first_lead = beats[0u64].lead.clone()
+    let first_label = if first_lead.bucket == "quiet" && first_lead.inc_count > 0u64 {
+        "${first_lead.service} (last seen): ${trunc_smart(first_lead.template, 62u64)}"
+    } else if first_lead.bucket == "quiet" {
+        "${first_lead.service} (absent): ${trunc_smart(first_lead.template, 64u64)}"
     } else {
-        "${loudest.service}, ${loudest.inc_count} ${loudest.level}"
+        "${first_lead.service}: ${trunc_smart(first_lead.template, 72u64)}"
+    }
+    let loud_label = if loudest.bucket == "quiet" {
+        "${loudest.service}, quiet (${fmt_delta_pair(loudest, windows_differ)}): ${trunc_smart(loudest.template, 56u64)}"
+    } else {
+        "${loudest.service}, ${loudest.inc_count}x ${trunc_smart(loudest.template, 64u64)}"
     }
     let loud_hdr_code = if level_priority(loudest.level) >= 3u64 {
         "1;31"
@@ -370,29 +489,38 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     } else {
         ""
     }
-    let first_hdr = paint("CHANGED FIRST", "1;36", color)
-    let first_val = paint(pad_right(first_label, 42u64), "1", color)
-    let loud_hdr = paint("LOUDEST", loud_hdr_code, color)
-    let loud_val = paint(loud_label, loud_val_code, color)
-    out.push_str("$first_hdr  $first_val $loud_hdr  $loud_val\n\n")
+    out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint(first_label, "1", color)}\n")
+    out.push_str("${paint("LOUDEST", loud_hdr_code, color)}        ${paint(loud_label, loud_val_code, color)}\n\n")
 
     let shown_beats: Vec<StoryBeat> = []
     let not_shown_ids: Vec<str> = []
-    let has_major_beat = for b in beats {
-        if level_priority(b.level) >= 2u64 || b.primary_count >= 5u64 || b.bucket == "quiet" {
-            break true
+    let first_err_ns: Option<i64> = .None
+    for b in beats {
+        if level_priority(b.lead.level) >= 3u64 {
+            if b.lead_ns is .Some(t) {
+                first_err_ns = .Some(t)
+                break
+            }
         }
-    } else {
-        false
     }
 
     let kept_beats: Vec<StoryBeat> = []
     for idx in 0u64..beats.len() {
         let b = beats[idx]
-        let is_late_singleton_info = idx > 0u64 && has_major_beat && b.is_one_off_burst &&
-            b.ids.len() == 1u64 && b.primary_count == 1u64 && level_priority(b.level) <= 1u64
+        let is_late_singleton_info = if idx > 0u64 && b.is_one_off_burst &&
+            b.related_ids.is_empty() && b.lead.inc_count == 1u64 && level_priority(b.lead.level) <= 1u64 {
+            match first_err_ns {
+                .Some(e0) => match b.lead_ns {
+                    .Some(bt) => bt > e0 && (bt - e0) > 30_000_000_000i64
+                    .None => false
+                }
+                .None => false
+            }
+        } else {
+            false
+        }
         if is_late_singleton_info {
-            not_shown_ids.push(b.ids[0u64].clone())
+            not_shown_ids.push(b.lead.id.clone())
         } else {
             kept_beats.push(b.clone())
         }
@@ -405,19 +533,20 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     } else {
         let ranked = kept_beats.clone()
         ranked.sort_by({ a, b => cmp_beats_by_importance(a, b) })
-        let keep_first_id = first_beat.ids[0u64].clone()
-        let picked_first_ids: Set<str> = Set.new()
-        picked_first_ids.insert(keep_first_id.clone())
-        shown_beats.push(first_beat.clone())
+        let keep_first_id = beats[0u64].lead.id.clone()
+        let picked_ids: Set<str> = Set.new()
+        picked_ids.insert(keep_first_id.clone())
+        shown_beats.push(beats[0u64].clone())
         for b in ranked {
-            let k = b.ids[0u64].clone()
-            if picked_first_ids.contains(k) { continue }
+            let k = b.lead.id.clone()
+            if picked_ids.contains(k) { continue }
             if shown_beats.len() < 7u64 {
-                picked_first_ids.insert(k)
+                picked_ids.insert(k)
                 shown_beats.push(b.clone())
             } else {
-                for id in b.ids {
-                    not_shown_ids.push(id.clone())
+                not_shown_ids.push(b.lead.id.clone())
+                for rid in b.related_ids {
+                    not_shown_ids.push(rid.clone())
                 }
             }
         }
@@ -425,45 +554,62 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     }
 
     let win_start = parse_ts_str(rep.summary.incident_start_ts)
-    let active_err_beats: u64 = 0u64
     for b in shown_beats {
-        let off = fmt_offset(win_start, b.start_ns)
-        let desc = format_beat_desc(b)
-        let cnt = if b.bucket == "quiet" || b.is_one_off_burst { "" } else { "${b.primary_count}" }
-        let id_col = fmt_id_list(b.ids.view_of())
-        let line_col = if b.first_line > 0u64 { "L${b.first_line}" } else { "-" }
+        let g = b.lead
+        let off = fmt_offset(win_start, b.lead_ns)
+        let desc = format_beat_desc(b, windows_differ, 64u64)
+        let cnt = if g.bucket == "quiet" || b.is_one_off_burst { "" } else { "${g.inc_count}" }
+        let line_col = if g.event_line > 0u64 { "L${g.event_line}" } else { "-" }
         let off_s = paint(pad_right(off, 7u64), if off == "absent" { "33" } else { "36" }, color)
-        let svc_s = paint(pad_right(b.service, 18u64), "1", color)
-        let desc_s = paint(pad_right(desc, 54u64), beat_desc_color(b.level, b.bucket), color)
+        let svc_s = paint(pad_right(g.service, 18u64), "1", color)
+        let desc_s = paint(pad_right(desc, 64u64), beat_desc_color(g.level, g.bucket), color)
         let cnt_s = if cnt.is_empty() {
             pad_left(cnt, 6u64)
         } else {
-            paint(pad_left(cnt, 6u64), beat_count_color(b.level, b.bucket), color)
+            paint(pad_left(cnt, 6u64), beat_count_color(g.level, g.bucket), color)
         }
-        let id_s = paint(pad_right(id_col, 9u64), "2", color)
+        let id_s = paint(pad_right(g.id, 4u64), "2", color)
         let line_s = paint(line_col, "2", color)
         out.push_str("$off_s $svc_s $desc_s $cnt_s  $id_s $line_s\n")
-        if b.still_active && level_priority(b.level) >= 3u64 {
-            active_err_beats += 1u64
+        if !b.related_ids.is_empty() {
+            let rel_joined = std.text.join(b.related_ids, ", ")
+            let rel_note = "+${b.related_ids.len()} related: $rel_joined"
+            out.push_str("                           ${paint(rel_note, "2", color)}\n")
         }
     }
 
-    if active_err_beats > 0u64 {
-        let active_note = if active_err_beats == 1u64 {
-            "error still active when the log ends"
-        } else {
-            "errors still active when the log ends"
+    let min_err_tail: Option<i64> = .None
+    for g in anomalies {
+        if level_priority(g.level) >= 3u64 {
+            if g.last_seen_before_end_secs is .Some(secs) {
+                let closer = match min_err_tail {
+                    .None => true
+                    .Some(cur) => secs < cur
+                }
+                if closer {
+                    min_err_tail = .Some(secs)
+                }
+            }
         }
-        out.push_str("                           ${paint(active_note, "31", color)}\n")
+    }
+    if min_err_tail is .Some(secs) {
+        let tail_note = "last error ${fmt_dur_secs(secs)} before log ends"
+        let tail_code = if secs <= 30i64 { "31" } else { "2" }
+        out.push_str("                           ${paint(tail_note, tail_code, color)}\n")
     }
 
     out.push_str("\n")
     for mm in rep.mismatches {
         out.push_str("${paint("DOESN'T LINE UP", "1;33", color)}  ${paint(mm, "33", color)}\n")
     }
-    if !not_shown_ids.is_empty() {
+    if !not_shown_ids.is_empty() && rep.summary.omitted_by_top > 0u64 {
+        let joined = std.text.join(not_shown_ids, ", ")
+        out.push_str("${paint("NOT SHOWN        $joined (+${rep.summary.omitted_by_top} cut by --top)", "2", color)}\n")
+    } else if !not_shown_ids.is_empty() {
         let joined = std.text.join(not_shown_ids, ", ")
         out.push_str("${paint("NOT SHOWN        $joined", "2", color)}\n")
+    } else if rep.summary.omitted_by_top > 0u64 {
+        out.push_str("${paint("NOT SHOWN        ${rep.summary.omitted_by_top} groups cut by --top", "2", color)}\n")
     }
     out.push_str("${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
 
@@ -496,7 +642,8 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     let quiet_s = paint("quiet=${s.quiet_groups}", "33", color)
     let stable_s = paint("stable=${s.stable_groups}", "2", color)
     out.push_str("$title baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
-    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s, $stable_s) | sort=$order_label\n")
+    let cut_s = if s.omitted_by_top > 0u64 { " | cut_by_top=${s.omitted_by_top}" } else { "" }
+    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s, $stable_s) | sort=$order_label$cut_s\n")
 
     let wrote_cav = false
     for sv in rep.service_volumes {
@@ -525,7 +672,7 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
         let line_col = if g.event_line > 0u64 { "${g.event_line}" } else { "-" }
         let cnt_col = "${g.base_count}->${g.inc_count}"
         let rat_col = fmt_ratio(g.rate_ratio)
-        let tmpl = trunc_line(g.template, 78u64)
+        let tmpl = trunc_smart(g.template, 78u64)
         let id_s = paint(pad_right(g.id, 4u64), "1", color)
         let bkt_s = paint(pad_right(g.bucket, 6u64), table_bucket_color(g.bucket), color)
         let ts_s = paint(pad_right(ts_col, 20u64), if ts_col == "absent" { "33" } else { "36" }, color)

@@ -448,5 +448,157 @@ test "story header keeps ellipsis and spacing intact for long service names" {
         DiffConfig {},
     )
     let card = render_story_report(rep, false)
-    assert card.contains("CHANGED FIRST  emailservice: A request to send order ...  LOUDEST  emailservice, 1 error")
+    assert card.contains("INCIDENT       i.ndjson")
+    assert card.contains("CHANGED FIRST  emailservice: A request to send order confirmation failed unexpectedly")
+    assert card.contains("LOUDEST        emailservice, 1x A request to send order confirmation failed unexpectedly")
+}
+
+test "newest-first logs pair first and last lines with their timestamps" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"frontend","level":"info","msg":"ok"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:12:00Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:06:00Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:00:10Z","service":"frontend","level":"error","msg":"failed to retrieve ads"}
+{"ts":"2026-12-23T14:00:00Z","service":"frontend","level":"info","msg":"ok"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig {},
+    )
+    assert rep.groups.len() == 1u64
+    let g = rep.groups[0u64]
+    assert g.first_seen_ts == "2026-12-23T14:00:10Z"
+    assert g.first_seen_line == 3u64
+    assert g.event_line == 3u64
+    assert g.last_seen_ts == "2026-12-23T14:12:00Z"
+    assert g.last_seen_line == 1u64
+    assert g.last_seen_before_end_secs == .Some(0i64)
+}
+
+test "python error types and tracebacks infer error level without matching error: nil" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"emailservice","level":"","msg":"status error: nil"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"emailservice","level":"","msg":"status error: nil"}
+{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"","msg":"Traceback (most recent call last):"}
+{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"","msg":"AttributeError: _Server object has no attribute Check"}
+{"ts":"2026-12-23T14:00:02Z","service":"emailservice","level":"","msg":"TypeError: missing 1 required positional argument"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig { include_stable: true },
+    )
+    let err_count: u64 = 0u64
+    let saw_nil_info = false
+    for g in rep.groups {
+        if g.bucket == "new" {
+            assert g.level == "error"
+            err_count += 1u64
+        } else if g.template.contains("nil") {
+            assert g.level == "info"
+            saw_nil_info = true
+        }
+    }
+    assert err_count == 3u64
+    assert saw_nil_info
+}
+
+test "story preserves receipt integrity, interleaving, top earliest anomaly, rates, and exact tail time" {
+    let base_buf = std.bytes.Bytes.new()
+    for i in 0u64..20u64 {
+        base_buf.push_str("{\"ts\":\"2026-12-23T13:0${i % 6u64}:00Z\",\"service\":\"adservice\",\"level\":\"info\",\"msg\":\"req a\"}\n")
+    }
+    for i in 0u64..40u64 {
+        base_buf.push_str("{\"ts\":\"2026-12-23T13:2${i % 6u64}:00Z\",\"service\":\"adservice\",\"level\":\"info\",\"msg\":\"req b\"}\n")
+    }
+    base_buf.push_str("{\"ts\":\"2026-12-23T13:30:00Z\",\"service\":\"adservice\",\"level\":\"info\",\"msg\":\"keep\"}\n")
+
+    let inc = """
+{"ts":"2026-12-23T14:00:00Z","service":"adservice","level":"info","msg":"keep"}
+{"ts":"2026-12-23T14:00:05Z","service":"adservice","level":"info","msg":"req a"}
+{"ts":"2026-12-23T14:00:06Z","service":"adservice","level":"info","msg":"req b"}
+{"ts":"2026-12-23T14:00:07Z","service":"adservice","level":"info","msg":"req b"}
+{"ts":"2026-12-23T14:00:09Z","service":"adservice","level":"info","msg":"shutting down gRPC ads server"}
+{"ts":"2026-12-23T14:00:10Z","service":"frontend","level":"error","msg":"failed to send order confirmation to u@x : rpc error: code = Unimplemented desc = Method not found!"}
+{"ts":"2026-12-23T14:00:11Z","service":"frontend","level":"error","msg":"failed to send order confirmation to u@x : rpc error: code = Unimplemented desc = Method not found!"}
+{"ts":"2026-12-23T14:00:14Z","service":"adservice","level":"info","msg":"AdService starting."}
+{"ts":"2026-12-23T14:00:17Z","service":"adservice","level":"info","msg":"Nov 18 AM SerializingExecutor run"}
+{"ts":"2026-12-23T14:00:17Z","service":"adservice","level":"error","msg":"java.lang.NullPointerException: Cannot invoke Collection.toArray because p1 is null"}
+{"ts":"2026-12-23T14:00:18Z","service":"adservice","level":"info","msg":"Nov 18 AM SerializingExecutor run"}
+{"ts":"2026-12-23T14:00:18Z","service":"adservice","level":"error","msg":"java.lang.NullPointerException: Cannot invoke Collection.toArray because p1 is null"}
+{"ts":"2026-12-23T14:07:28Z","service":"adservice","level":"info","msg":"keep"}
+"""
+    let b_txt = base_buf.to_str()?
+    let rep = run_diff(
+        [parse_ndjson_content("base.ndjson", b_txt)],
+        parse_ndjson_content("inc.ndjson", inc),
+        DiffConfig {},
+    )
+    let card = render_story_report(rep, false)
+    assert !card.contains("20->2")
+    assert !card.contains("stopped (")
+    assert card.contains("last seen (")
+    assert card.contains("/m,")
+    assert card.contains("+1 related:")
+    assert card.contains("code = Unimplemented desc = Method not found!")
+    assert card.contains("L10")
+    assert card.contains("last error 7m10s before log ends")
+    assert !card.contains("still active")
+
+    let lines = card.lines()
+    let shut_idx: u64 = 0u64
+    let front_idx: u64 = 0u64
+    let start_idx: u64 = 0u64
+    let npe_idx: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let ln = lines[i]
+        if ln.starts_with("+0:09") && ln.contains("shutting down") { shut_idx = i }
+        if ln.starts_with("+0:10") && ln.contains("frontend") { front_idx = i }
+        if ln.starts_with("+0:14") && ln.contains("AdService starting.") { start_idx = i }
+        if ln.starts_with("+0:17") && ln.contains("NullPointerException") { npe_idx = i }
+    }
+    assert shut_idx > 0u64
+    assert front_idx > shut_idx
+    assert start_idx > front_idx
+    assert npe_idx > start_idx
+}
+
+test "top limit preserves earliest anomaly and reports cut count" {
+    let base = """
+{"ts":"2026-12-23T13:00:00Z","service":"api","level":"info","msg":"ok"}
+"""
+    let inc = """
+{"ts":"2026-12-23T14:00:01Z","service":"deploy","level":"info","msg":"rolled out api v2"}
+{"ts":"2026-12-23T14:01:00Z","service":"api","level":"error","msg":"err alpha"}
+{"ts":"2026-12-23T14:01:01Z","service":"api","level":"error","msg":"err alpha"}
+{"ts":"2026-12-23T14:01:02Z","service":"api","level":"error","msg":"err beta"}
+{"ts":"2026-12-23T14:01:03Z","service":"api","level":"error","msg":"err beta"}
+{"ts":"2026-12-23T14:01:04Z","service":"api","level":"error","msg":"err gamma"}
+{"ts":"2026-12-23T14:01:05Z","service":"api","level":"error","msg":"err gamma"}
+{"ts":"2026-12-23T14:01:06Z","service":"api","level":"error","msg":"err delta"}
+{"ts":"2026-12-23T14:01:07Z","service":"api","level":"error","msg":"err delta"}
+{"ts":"2026-12-23T14:01:08Z","service":"api","level":"error","msg":"err epsilon"}
+{"ts":"2026-12-23T14:01:09Z","service":"api","level":"error","msg":"err epsilon"}
+"""
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base)],
+        parse_ndjson_content("i.ndjson", inc),
+        DiffConfig { top: 4u64 },
+    )
+    assert rep.groups.len() == 4u64
+    assert rep.summary.omitted_by_top == 2u64
+    let has_deploy = for g in rep.groups {
+        if g.service == "deploy" { break true }
+    } else {
+        false
+    }
+    assert has_deploy
+    let card = render_story_report(rep, false)
+    assert card.contains("CHANGED FIRST  deploy: rolled out api v2")
+    assert card.contains("cut by --top")
 }

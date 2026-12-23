@@ -211,6 +211,25 @@ priv fn is_continuation_line(raw: str) -> bool {
     t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):")
 }
 
+priv fn has_typed_error_colon(low: str) -> bool {
+    let n = low.len()
+    if n < 7u64 { return false }
+    for i in 1u64..(n - 5u64) {
+        if low.byte(i) == 101u8 &&
+            low.byte(i + 1u64) == 114u8 &&
+            low.byte(i + 2u64) == 114u8 &&
+            low.byte(i + 3u64) == 111u8 &&
+            low.byte(i + 4u64) == 114u8 &&
+            low.byte(i + 5u64) == 58u8 {
+            let prev = low.byte(i - 1u64)
+            if (prev >= 97u8 && prev <= 122u8) || prev == 95u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
     if !error_type.is_empty() { return "error" }
     let low = std.text.ascii_lower_str(msg.trim())
@@ -221,6 +240,7 @@ priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
     if low.starts_with("severe:") || low.starts_with("error:") || low.starts_with("err:") ||
         low.starts_with("fail:") || low.starts_with("failed to ") ||
         low.contains("rpc error:") || low.contains("exception:") || low.contains("exception ") ||
+        low.contains("traceback") || has_typed_error_colon(low) ||
         low.contains("request error") || low.contains("context deadline exceeded") ||
         low.contains("connection refused") {
         return "error"
