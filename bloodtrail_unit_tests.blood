@@ -1,0 +1,774 @@
+namespace bloodtrail
+
+priv fn assert_near(actual: f64, expected: f64, tol: f64) needs { std.test.Asserts } {
+    let diff = if actual >= expected { actual - expected } else { expected - actual }
+    assert diff <= tol
+}
+
+priv fn make_rec(svc: str, lvl: str, msg: str, evt: str, err_t: str, code: str, frame: str) -> LogRecord {
+    LogRecord {
+        line_no: 1u64,
+        ts_ns: .None,
+        ts_str: "",
+        service: svc.clone(),
+        level: lvl.clone(),
+        event: evt.clone(),
+        error_type: err_t.clone(),
+        status_code: code.clone(),
+        pod: "",
+        trace_id: "",
+        top_frame: frame.clone(),
+        message: msg.clone(),
+        raw_excerpt: msg.clone(),
+    }
+}
+
+test "wasm bridge forwards env, root and relative paths, and rejects malformed input" {
+    let base = "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n"
+    let inc = "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n"
+    let req = WasmRequest {
+        args: ["--format", "story", "-b", "/base.ndjson", "-i", "inc.ndjson"],
+        files: [
+            WasmFile { path: "/base.ndjson", content: base },
+            WasmFile { path: "inc.ndjson", content: inc },
+        ],
+        env: [WasmEnvVar { key: "FORCE_COLOR", value: "1" }],
+        is_tty: false,
+    }
+    let req_bytes = std.bytes.of_str(std.json.encode(req))
+    let probe: Vec<u8> = [0u8]
+    let need = bloodtrail_wasm_exec(req_bytes.view_of(), mut probe.view_of_mut())
+    assert need < 0i64
+    let cap = (-need).to_u64()
+    let buf: Vec<u8> = []
+    for _i in 0u64..cap { buf.push(0u8) }
+    let written = bloodtrail_wasm_exec(req_bytes.view_of(), mut buf.view_of_mut())
+    assert written == -need
+    let resp = std.json.decode<WasmResponse>(std.text.from_utf8_slice(buf.view_of())?)?
+    assert resp.exit_code == 0u8
+    assert has_ansi(resp.stdout)
+    assert resp.stderr.is_empty()
+
+    let bad_utf8: Vec<u8> = [255u8, 254u8]
+    let out_u: Vec<u8> = []
+    for _i in 0u64..256u64 { out_u.push(0u8) }
+    let n_u = bloodtrail_wasm_exec(bad_utf8.view_of(), mut out_u.view_of_mut())
+    assert n_u > 0i64
+    let r_u = std.json.decode<WasmResponse>(std.text.from_utf8_slice(out_u.view_of()[0u64..n_u.to_u64()])?)?
+    assert r_u.exit_code == 2u8
+    assert r_u.stderr.contains("UTF-8")
+
+    let bad_json = std.bytes.of_str("{not json")
+    let out_j: Vec<u8> = []
+    for _i in 0u64..256u64 { out_j.push(0u8) }
+    let n_j = bloodtrail_wasm_exec(bad_json.view_of(), mut out_j.view_of_mut())
+    assert n_j > 0i64
+    let r_j = std.json.decode<WasmResponse>(std.text.from_utf8_slice(out_j.view_of()[0u64..n_j.to_u64()])?)?
+    assert r_j.exit_code == 2u8
+    assert r_j.stderr.contains("JSON")
+}
+
+test "cli handles help, errors, numeric overrides, and check subcommand" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let base_s = "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n"
+        let inc_s = """
+{"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"ok"}
+{"ts":"2026-12-23T14:00:01Z","service":"api","level":"error","msg":"err alpha"}
+{"ts":"2026-12-23T14:00:02Z","service":"api","level":"error","msg":"err alpha"}
+{"ts":"2026-12-23T14:00:03Z","service":"api","level":"error","msg":"err beta"}
+"""
+        std.sys.write_text("b.ndjson", base_s)?
+        std.sys.write_text("i.ndjson", inc_s)?
+
+        assert run_cli([]) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-h"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--baseline")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("bloodtrail check")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["-b", "b.ndjson"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodtrail: requires")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["-i", "i.ndjson"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodtrail: requires")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--top", "bad"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid --top")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--surge-ratio", "bad"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid --surge-ratio")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--format", "xml"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("invalid --format")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        assert run_cli(["-b", "b.ndjson", "-i", "i.ndjson", "--bogus"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown argument")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let rc = run_cli([
+            "--baseline", "b.ndjson", "--incident", "i.ndjson",
+            "--top", "2", "--min-new", "2", "--min-surge", "4", "--min-quiet", "6",
+            "--surge-ratio", "4.0", "--baseline-secs", "120", "--incident-secs", "60",
+            "--include-stable", "--timeline", "-f", "json", "--compact",
+        ])
+        assert rc == 0u8
+        let diff_json = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.Capture.clear_stdout()
+        let rep = std.json.decode<DiffReport>(diff_json)?
+        assert rep.files[0u64].window_secs == 120.0f64
+        assert rep.files[1u64].window_secs == 60.0f64
+        assert rep.summary.new_groups == 1u64
+        assert rep.groups.len() == 2u64
+
+        std.sys.write_text("receipts.json", diff_json)?
+        let good_claims = ClaimsInput {
+            hypotheses: [HypothesisClaim {
+                summary: "alpha error",
+                confidence: "high",
+                cited_ids: ["N1"],
+                claimed_metrics: [
+                    ClaimedMetric { id: "N1", field: "inc_count", value: "2" },
+                    ClaimedMetric { id: "N1", field: "base_count", value: "0" },
+                    ClaimedMetric { id: "N1", field: "level", value: "error" },
+                    ClaimedMetric { id: "N1", field: "bucket", value: "new" },
+                    ClaimedMetric { id: "N1", field: "first_seen_ts", value: "2026-12-23T14:00:01Z" },
+                    ClaimedMetric { id: "N1", field: "last_seen_ts", value: "2026-12-23T14:00:02Z" },
+                ],
+                evidence_against: [],
+                disconfirming_check: "verify api deploy",
+            }],
+            explained_omissions: [],
+        }
+        std.sys.write_text("good.json", std.json.encode(good_claims))?
+
+        let bad_claims = ClaimsInput {
+            hypotheses: [HypothesisClaim {
+                summary: "wrong",
+                confidence: "low",
+                cited_ids: [],
+                claimed_metrics: [ClaimedMetric { id: "N1", field: "unknown_field", value: "1" }],
+                evidence_against: [],
+                disconfirming_check: "",
+            }],
+            explained_omissions: ["N99"],
+        }
+        std.sys.write_text("bad.json", std.json.encode(bad_claims))?
+
+        assert run_cli(["check", "-h"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["check", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["check", "--receipts", "receipts.json", "--claims", "good.json", "--compact"]) == 0u8
+        let chk_ok = std.sys.Stdio.Capture.stdout_text()?
+        assert chk_ok.contains("\"citations_checked\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["check", "-r", "receipts.json", "-c", "bad.json"]) == 1u8
+        let chk_bad = std.sys.Stdio.Capture.stdout_text()?
+        assert chk_bad.contains("\"citations_failed\"")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["check", "-r"]) == 2u8
+        assert run_cli(["check", "-c"]) == 2u8
+        assert run_cli(["check", "-r", "receipts.json"]) == 2u8
+        assert run_cli(["check", "-c", "good.json"]) == 2u8
+        assert run_cli(["check", "--nope"]) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("bloodtrail:")
+    }
+}
+
+test "parse normalizes all levels, epoch timestamps, frames, plain lines, and nested loki fields" {
+    let fatal_cases = ["fatal", "crit", "critical", "panic", "emerg", "alert", "0", "1", "2"]
+    for lv in fatal_cases { assert normalize_level(lv) == "fatal" }
+    let err_cases = ["err", "error", "severe", "3"]
+    for lv in err_cases { assert normalize_level(lv) == "error" }
+    let warn_cases = ["warn", "warning", "4"]
+    for lv in warn_cases { assert normalize_level(lv) == "warn" }
+    let info_cases = ["", "info", "notice", "5", "6"]
+    for lv in info_cases { assert normalize_level(lv) == "info" }
+    let dbg_cases = ["debug", "trace", "7"]
+    for lv in dbg_cases { assert normalize_level(lv) == "debug" }
+    assert normalize_level("custom") == "custom"
+
+    let want_ns = 1_798_034_403_000_000_000i64
+    assert parse_ts_str("1798034403") == .Some(want_ns)
+    assert parse_ts_str("1798034403000") == .Some(want_ns)
+    assert parse_ts_str("1798034403000000") == .Some(want_ns)
+    assert parse_ts_str("1798034403000000000") == .Some(want_ns)
+    assert parse_ts_str("12345") is .None
+    assert parse_ts_str("") is .None
+
+    let rt_stack = """
+    at runtime.gopark(/usr/lib/go/runtime.go:1)
+    at java.lang.Thread.run(Thread.java:750)
+    at java.util.HashMap.get(HashMap.java:10)
+    at node:internal/timers:40
+    File "/usr/lib/python3/site-packages/pkg.py", line 12
+    File "/usr/lib/python/lib.py", line 9
+    File "/app/handler.py", line 42
+"""
+    assert extract_top_frame(rt_stack).contains("handler.py")
+    assert extract_top_frame("at runtime.main(runtime.go:1)").contains("runtime.go:1")
+    assert extract_top_frame("panic at src/main.rs:99").contains("main.rs:99")
+    assert extract_top_frame("boom at src/app.ts:12").contains("app.ts:12")
+    assert extract_top_frame("boom at src/app.js:12").contains("app.js:12")
+    assert extract_top_frame("boom at src/app.blood:12").contains("app.blood:12")
+
+    let sample = """
+{"labels":{"service":"loki-app"},"line":"{\\"msg\\":\\"inner fail\\",\\"level\\":\\"warn\\",\\"event\\":\\"ev1\\",\\"status_code\\":503,\\"stack\\":\\"at pkg.Run(/app/svc.go:7)\\",\\"ts\\":\\"2026-12-23T14:00:00Z\\"}"}
+{"ts":"2026-12-23T14:00:01Z","service":"s","level":"","msg":"fatal: disk died"}
+{"ts":"2026-12-23T14:00:02Z","service":"s","level":"","msg":"panic: nil"}
+{"ts":"2026-12-23T14:00:03Z","service":"s","level":"","msg":"crit: bad"}
+{"ts":"2026-12-23T14:00:04Z","service":"s","level":"","msg":"process out of memory"}
+{"ts":"2026-12-23T14:00:05Z","service":"s","level":"","msg":"pod oomkilled"}
+{"ts":"2026-12-23T14:00:06Z","service":"s","level":"","msg":"err: bad socket"}
+{"ts":"2026-12-23T14:00:07Z","service":"s","level":"","msg":"fail: write"}
+{"ts":"2026-12-23T14:00:08Z","service":"s","level":"","msg":"exception in worker"}
+{"ts":"2026-12-23T14:00:09Z","service":"s","level":"","msg":"traceback: bad frame"}
+{"ts":"2026-12-23T14:00:10Z","service":"s","level":"","msg":"context deadline exceeded"}
+{"ts":"2026-12-23T14:00:11Z","service":"s","level":"","msg":"connection refused"}
+{"ts":"2026-12-23T14:00:12Z","service":"s","level":"","msg":"request error"}
+{"ts":"2026-12-23T14:00:13Z","service":"s","level":"","msg":"downstream request error"}
+{"ts":"2026-12-23T14:00:14Z","service":"s","level":"","msg":"warn: slow"}
+{"ts":"2026-12-23T14:00:15Z","service":"s","level":"","msg":"warning: slower"}
+{"ts":"2026-12-23T14:00:16Z","service":"s","level":"","msg":"debug: detail"}
+{"ts":"2026-12-23T14:00:17Z","service":"s","level":"","msg":"trace: detail"}
+{"ts":"2026-12-23T14:00:18Z","service":"s","level":"","msg":"err: nil; ok=true"}
+{"ts":"2026-12-23T14:00:19Z","service":"s","level":"","msg":"error: <nil>, error: null, error: \"\", error: false"}
+{"ts":"2026-12-23T14:00:20Z","service":"s","level":"","msg":"error: 0} ok error: 0] ok error: 0) ok error: 0\tok"}
+2026-12-23T14:00:21Z WARN myworker: slow loop
+\tat app.Loop(/app/loop.py:12)
+    ... 4 more
+    goroutine 12 [running]:
+Caused by: io timeout
+Traceback (most recent call last):
+2026-12-23T14:00:22Z ERR plain err
+2026-12-23T14:00:23Z WARNING plain warn
+2026-12-23T14:00:24Z INFO plain info
+2026-12-23T14:00:25Z DEBUG plain dbg
+2026-12-23T14:00:26Z FATAL plain fatal
+2026-12-23T14:00:27Z PANIC plain panic
+plain message without header
+"""
+    let p = parse_ndjson_content("mix.ndjson", sample)
+    assert p.continuation_lines == 5u64
+    assert p.fallback_lines == 8u64
+
+    let r0 = p.records[0u64]
+    assert r0.service == "loki-app"
+    assert r0.level == "warn"
+    assert r0.event == "ev1"
+    assert r0.status_code == "503"
+    assert r0.top_frame.contains("svc.go:7")
+    assert r0.ts_str == "2026-12-23T14:00:00Z"
+
+    for i in 1u64..6u64 { assert p.records[i].level == "fatal" }
+    for i in 6u64..14u64 { assert p.records[i].level == "error" }
+    assert p.records[14u64].level == "warn"
+    assert p.records[15u64].level == "warn"
+    assert p.records[16u64].level == "debug"
+    assert p.records[17u64].level == "debug"
+    assert p.records[18u64].level == "info"
+    assert p.records[19u64].level == "info"
+    assert p.records[20u64].level == "info"
+
+    assert p.records[21u64].service == "myworker"
+    assert p.records[21u64].level == "warn"
+    assert p.records[21u64].top_frame.contains("loop.py:12")
+    assert p.records[22u64].level == "error"
+    assert p.records[23u64].level == "warn"
+    assert p.records[24u64].level == "info"
+    assert p.records[25u64].level == "debug"
+    assert p.records[26u64].level == "fatal"
+    assert p.records[27u64].level == "fatal"
+    assert p.records[28u64].service == "unknown"
+}
+
+test "template masks every atom kind, preserves non-matches, and deduplicates clusters" {
+    let toks = tokenize_and_mask("42 -7 +3.14 550e8400-e29b-41d4-a716-446655440000 10.0.10.42:8080 12ms 4kib 2026-12-23t14:05:09Z 14:05:09 14:05:09.123 49:C 0xdeadbeef 0XCAFE sha256:abcdef123456 deadbeef12 payments-7f9b8c9d4-xk2lp req_1001 trace_2002 tx_3003 ord_4004 usr_5005 sess_6006 job_7007 span_8008 k=99ms")
+    assert toks == [
+        "<NUM>", "<UUID>", "<IP>", "<DUR>", "<SIZE>", "<TS>", "<PID>",
+        "<HEX>", "sha256:<HEX>", "<HEX>", "payments-<POD>",
+        "req_<ID>", "trace_<ID>", "tx_<ID>", "ord_<ID>", "usr_<ID>",
+        "sess_<ID>", "job_<ID>", "span_<ID>", "k=<DUR>",
+    ]
+
+    let kept = tokenize_and_mask("1.2.3 10.0.10.42:abc 10.0.10.1234 550e8400-e29b-41d4-a716-44665544000g ms mb 14:05:09.ab 49:CC 0xzz abcdefab bad-nothex12-xk2lp req_1")
+    assert kept == [
+        "1.2.3", "10.0.10.42:abc", "10.0.10.1234",
+        "550e8400-e29b-41d4-a716-44665544000g", "ms", "mb",
+        "14:05:09.ab", "49:CC", "0xzz", "abcdefab", "bad-nothex12-xk2lp", "req_1",
+    ]
+
+    let seps = tokenize_and_mask("a\tb\nc\rd,e;f(g)h[i]j{k}l\"m'n")
+    assert seps == ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"]
+
+    assert normalize_path_like("/users/42/items/550e8400-e29b-41d4-a716-446655440000/abc123def/a@b123") == "/users/<ID>/items/<ID>/<ID>/a@b123"
+    assert normalize_path_like("relative/123") == "relative/123"
+
+    let m = miner_new()
+    let r_a = make_rec("api", "error", "failed reading shard alpha now", "/items/99", "IoErr", "500", "f.go:1")
+    let r_b = make_rec("api", "error", "failed reading shard beta now", "/items/100", "IoErr", "500", "f.go:1")
+    let r_c = make_rec("api", "error", "failed reading shard gamma now", "/items/101", "IoErr", "500", "f.go:1")
+    let r_d = make_rec("api", "error", "failed totally different words here", "/items/102", "IoErr", "500", "f.go:1")
+    assert build_struct_key(r_a) == "api|error|/items/<ID>|IoErr|500|f.go:1"
+
+    miner_observe(mut m, r_a)
+    miner_observe(mut m, r_b)
+    miner_observe(mut m, r_d)
+    assert m.clusters.len() == 2u64
+    assert m.clusters[0u64].template == "failed reading shard <*> now"
+
+    // Inject a duplicate cluster to verify miner_finalize deduplicates and re-indexes.
+    let dup = m.clusters[0u64].clone()
+    m.clusters.push(dup)
+    assert m.clusters.len() == 3u64
+    miner_finalize(mut m)
+    assert m.clusters.len() == 2u64
+
+    // Add a more specific cluster in the same bucket to exercise match_score preference.
+    let exact_rec = make_rec("api", "error", "failed reading shard exact now", "/items/99", "IoErr", "500", "f.go:1")
+    m.clusters.push(TemplateCluster {
+        id: 2u64,
+        struct_key: build_struct_key(exact_rec),
+        service: "api",
+        level: "error",
+        event: "/items/99",
+        error_type: "IoErr",
+        status_code: "500",
+        top_frame: "f.go:1",
+        tokens: tokenize_and_mask("failed reading shard exact now"),
+        template: "failed reading shard exact now",
+    })
+    miner_finalize(mut m)
+    assert miner_assign(m, exact_rec) == 2u64
+    assert miner_assign(m, r_c) == 0u64
+}
+
+test "diff checks approx_ln, time bins, service volumes, pods, traces, scores, and silence deduplication" {
+    assert approx_ln(0.0f64) == 0.0f64
+    assert approx_ln(-2.0f64) == 0.0f64
+    assert_near(approx_ln(1.0f64), 0.0f64, 0.000001f64)
+    assert_near(approx_ln(0.25f64), -1.38629436f64, 0.0001f64)
+    assert_near(approx_ln(1.8f64), 0.58778666f64, 0.0001f64)
+    assert_near(approx_ln(10.0f64), 2.30258509f64, 0.0001f64)
+
+    let base_buf = std.bytes.Bytes.new()
+    for i in 0u64..6u64 {
+        base_buf.push_str("{\"ts\":\"2026-12-23T13:0${i}:00Z\",\"service\":\"deadsvc\",\"level\":\"info\",\"msg\":\"tick a\"}\n")
+        base_buf.push_str("{\"ts\":\"2026-12-23T13:0${i}:30Z\",\"service\":\"deadsvc\",\"level\":\"info\",\"msg\":\"tick b\"}\n")
+    }
+    base_buf.push_str("{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"steady\"}\n")
+    base_buf.push_str("{\"ts\":\"2026-12-23T13:10:00Z\",\"service\":\"api\",\"level\":\"warn\",\"msg\":\"retry\"}\n")
+
+    let inc_buf = std.bytes.Bytes.new()
+    inc_buf.push_str("{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"steady\"}\n")
+    for i in 0u64..8u64 {
+        inc_buf.push_str("{\"ts\":\"2026-12-23T14:0${i}:00Z\",\"service\":\"api\",\"level\":\"warn\",\"pod\":\"p$i\",\"trace_id\":\"tr$i\",\"msg\":\"retry\"}\n")
+    }
+    inc_buf.push_str("{\"ts\":\"2026-12-23T14:09:00Z\",\"service\":\"brandnew\",\"level\":\"fatal\",\"pod\":\"bn-1\",\"trace_id\":\"tr-bn\",\"msg\":\"crash\"}\n")
+    inc_buf.push_str("{\"ts\":\"2026-12-23T14:10:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"steady\"}\n")
+
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", base_buf.to_str()?)],
+        parse_ndjson_content("i.ndjson", inc_buf.to_str()?),
+        DiffConfig { include_stable: true },
+    )
+
+    assert rep.summary.bin_secs == 50.0f64
+    // Two quiet templates on deadsvc produce only one deduplicated silence mismatch.
+    let dead_mm: u64 = 0u64
+    for mm in rep.mismatches {
+        if mm.contains("deadsvc dropped to zero logs") { dead_mm += 1u64 }
+    }
+    assert dead_mm == 1u64
+
+    let saw_dead_vol = false
+    let saw_new_vol = false
+    let saw_api_vol = false
+    for sv in rep.service_volumes {
+        if sv.service == "deadsvc" {
+            assert sv.base_lines == 12u64
+            assert sv.inc_lines == 0u64
+            assert sv.pipeline_caveat == "service_zero_logs_check_collector_or_replicas"
+            assert sv.volume_ratio == .Some(0.0f64)
+            saw_dead_vol = true
+        }
+        if sv.service == "brandnew" {
+            assert sv.base_lines == 0u64
+            assert sv.inc_lines == 1u64
+            assert sv.pipeline_caveat == "new_service_in_incident"
+            assert sv.volume_ratio is .None
+            saw_new_vol = true
+        }
+        if sv.service == "api" {
+            assert sv.base_lines == 2u64
+            assert sv.inc_lines == 10u64
+            assert sv.pipeline_caveat == ""
+            assert sv.volume_ratio == .Some(5.0f64)
+            saw_api_vol = true
+        }
+    }
+    assert saw_dead_vol && saw_new_vol && saw_api_vol
+
+    // Tier ordering places agreed anomalies ahead of stable, and checks exact scores, caps, and bins.
+    assert rep.groups[rep.groups.len() - 1u64].bucket == "stable"
+    let saw_retry = false
+    let saw_crash = false
+    let saw_quiet = false
+    for g in rep.groups {
+        if g.template == "retry" {
+            assert g.bucket == "surged"
+            assert g.affected_pods.len() == 6u64
+            assert g.sample_trace_ids.len() == 5u64
+            assert g.score > 5.0f64
+            assert g.time_bins.len() == 12u64
+            assert g.time_bins[0u64] == 1u64
+            assert g.time_bins[8u64] >= 1u64
+            assert g.last_seen_before_end_secs == .Some(180i64)
+            saw_retry = true
+        }
+        if g.template == "crash" {
+            assert g.bucket == "new"
+            assert g.score == 9.58f64
+            assert g.last_seen_before_end_secs == .Some(60i64)
+            saw_crash = true
+        }
+        if g.service == "deadsvc" && g.template == "tick a" {
+            assert g.bucket == "quiet"
+            assert g.score == 1.75f64
+            assert !g.sample_lines.is_empty()
+            assert g.sample_lines[0u64].source == "b.ndjson"
+            saw_quiet = true
+        }
+    }
+    assert saw_retry && saw_crash && saw_quiet
+
+    // Single-timestamp incident window exercises zero-span time bins and 60s default window.
+    let single_i = parse_ndjson_content("one.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"only\"}\n")
+    let single_b = parse_ndjson_content("one_b.ndjson", "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    let single_rep = run_diff([single_b], single_i, DiffConfig {})
+    assert single_rep.files[1u64].window_secs == 60.0f64
+    assert single_rep.groups[0u64].time_bins[0u64] == 1u64
+
+    // Timestamp-less incident records still track first and last line numbers.
+    let nots_b = parse_ndjson_content("nb.log", "ok line\n")
+    let nots_i = parse_ndjson_content("ni.log", "ok line\nboom line\nboom line\n")
+    let nots_rep = run_diff([nots_b], nots_i, DiffConfig {})
+    assert nots_rep.groups[0u64].first_seen_line == 2u64
+    assert nots_rep.groups[0u64].last_seen_line == 3u64
+}
+
+test "render covers colors, long durations, utf8 truncation, overflow beats, quiet headlines, and empty states" {
+    let base_ok = parse_ndjson_content("b.ndjson", "{\"ts\":\"2026-12-23T13:00:00.123456Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    let inc_ok = parse_ndjson_content("i.ndjson", "{\"ts\":\"2026-12-23T14:00:00.123456Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    let empty_rep = run_diff([base_ok], inc_ok, DiffConfig {})
+    let empty_story = render_story_report(empty_rep, false)
+    assert empty_story.contains("No new, surged, or quiet log groups matched current thresholds.")
+    assert empty_story.contains("2026-12-23T14:00:00Z")
+    let empty_text = render_text_report(empty_rep, TextRenderOptions { timeline_order: false, color: false })
+    assert empty_text.contains("No anomalous groups matched current thresholds.")
+
+    // Over 7 beats + late singleton info > 30s after first error + close counts + Exception lead preference + >1h window.
+    let b_long = """
+{"ts":"2026-12-23T10:00:00Z","service":"api","level":"info","msg":"ok"}
+{"ts":"2026-12-23T11:05:00Z","service":"api","level":"info","msg":"ok"}
+"""
+    let b2_long = """
+{"ts":"2026-12-22T10:00:00Z","service":"api","level":"info","msg":"ok"}
+{"ts":"2026-12-22T12:15:00Z","service":"api","level":"info","msg":"ok"}
+"""
+    let i_buf = std.bytes.Bytes.new()
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:00.500Z\",\"service\":\"svc0\",\"level\":\"fatal\",\"msg\":\"café café café café café café café café café café café café café café café café\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:01Z\",\"service\":\"svc1\",\"level\":\"error\",\"msg\":\"generic failure calling backend\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:01Z\",\"service\":\"svc1\",\"level\":\"error\",\"msg\":\"generic failure calling backend\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"svc1\",\"level\":\"error\",\"msg\":\"TimeoutException: upstream timed out\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"svc1\",\"level\":\"error\",\"msg\":\"TimeoutException: upstream timed out\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:05Z\",\"service\":\"svc2\",\"level\":\"warn\",\"msg\":\"warn two\"}\n")
+    for _w in 0u64..14u64 {
+        i_buf.push_str("{\"ts\":\"2026-12-23T14:00:05Z\",\"service\":\"svc2\",\"level\":\"warn\",\"msg\":\"warn two\"}\n")
+    }
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:06Z\",\"service\":\"svc3\",\"level\":\"error\",\"msg\":\"err three\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:07Z\",\"service\":\"svc4\",\"level\":\"error\",\"msg\":\"err four\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:08Z\",\"service\":\"svc5\",\"level\":\"error\",\"msg\":\"err five\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:09Z\",\"service\":\"svc6\",\"level\":\"error\",\"msg\":\"err six\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:10Z\",\"service\":\"svc7\",\"level\":\"error\",\"msg\":\"err seven\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:00:11Z\",\"service\":\"svc8\",\"level\":\"error\",\"msg\":\"err eight\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:01:00Z\",\"service\":\"svc9\",\"level\":\"info\",\"msg\":\"late singleton info\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:01:05Z\",\"service\":\"svc10\",\"level\":\"debug\",\"msg\":\"cut by top debug\"}\n")
+    i_buf.push_str("{\"ts\":\"2026-12-23T14:01:20Z\",\"service\":\"svc8\",\"level\":\"error\",\"msg\":\"err eight\"}\n")
+
+    let rich_rep = run_diff(
+        [parse_ndjson_content("b1.ndjson", b_long), parse_ndjson_content("b2.ndjson", b2_long)],
+        parse_ndjson_content("i.ndjson", i_buf.to_str()?),
+        DiffConfig { top: 11u64, include_stable: true },
+    )
+    let story_plain = render_story_report(rich_rep, false)
+    assert story_plain.contains("base 1h05m+2h15m")
+    assert story_plain.contains("TimeoutException: upstream timed out")
+    assert story_plain.contains("+1 related:")
+    assert story_plain.contains("NOT SHOWN")
+    assert story_plain.contains("cut by --top")
+    assert story_plain.contains("last error 0s before log ends")
+
+    let story_color = render_story_report(rich_rep, true)
+    assert story_color.contains("[1;31m")
+    assert story_color.contains("[31m")
+    assert story_color.contains("[33m")
+
+    let text_color = render_text_report(rich_rep, TextRenderOptions { timeline_order: false, color: true })
+    assert text_color.contains("Service caveats:")
+    assert text_color.contains("cut_by_top=")
+    assert text_color.contains("[36m")
+    assert text_color.contains("[1;31m")
+    assert text_color.contains("[33m")
+    assert text_color.contains("[2m")
+
+    // Quiet-only incident exercises quiet headline, absent folding, and caveat row in text output.
+    let q_base = std.bytes.Bytes.new()
+    q_base.push_str("{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n")
+    for i in 0u64..6u64 {
+        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i}:00Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job alpha\"}\n")
+        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i}:10Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job beta\"}\n")
+    }
+    let q_inc = parse_ndjson_content("qi.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n")
+    let q_rep = run_diff([parse_ndjson_content("qb.ndjson", q_base.to_str()?)], q_inc, DiffConfig {})
+    let q_story = render_story_report(q_rep, true)
+    assert q_story.contains("cron (absent):")
+    assert q_story.contains("cron, quiet (")
+    assert q_story.contains("absent (was")
+    let q_text = render_text_report(q_rep, TextRenderOptions { timeline_order: false, color: false })
+    assert q_text.contains("caveat: service_zero_logs_check_collector_or_replicas")
+}
+
+test "parse and template edge boundaries kill remaining operator mutants" {
+    let sample = """
+{"ts":"2026-12-23T14:00:00Z","service":"s","level":"","msg":"error: false positive detected"}
+{"ts":"2026-12-23T14:00:01Z","service":"s","level":"","msg":"error: false"}
+{"ts":"2026-12-23T14:00:02Z","service":"s","level":"","msg":"error: none"}
+{"ts":"2026-12-23T14:00:03Z","service":"s","level":"","msg":"1error: nope"}
+{"ts":"2026-12-23T14:00:04Z","service":"s","level":"","msg":"zerror: real failure"}
+2026-12-23T14:00:05Z ERROR app: crashed
+    File "main.py", line 9
+    at Foo.bar(App.java:10)
+    at run (index.ts:11)
+    at call (app.js:12)
+"""
+    let p = parse_ndjson_content("edge.ndjson", sample)
+    assert p.continuation_lines == 4u64
+    assert p.records[0u64].level == "error"
+    assert p.records[1u64].level == "info"
+    assert p.records[2u64].level == "info"
+    assert p.records[3u64].level == "info"
+    assert p.records[4u64].level == "error"
+
+    let bad_toks = tokenize_and_mask("550e8400Xe29b-41d4-a716-446655440000 550e8400-e29bX41d4-a716-446655440000 550e8400-e29b-41d4Xa716-446655440000 550e8400-e29b-41d4-a716X446655440000 a4:05:09 1a:05:09 14:a5:09 14:0a:09 14:05:a9 14:05:0a 14:05:09. 14:05:09x12 49:1")
+    assert bad_toks.len() == 13u64
+    for tok in bad_toks {
+        assert tok != "<UUID>" && tok != "<TS>" && tok != "<PID>"
+    }
+
+    // Distinct first concrete anchors stay in distinct buckets even when 75% of tokens match.
+    let m = miner_new()
+    let r1 = make_rec("api", "error", "alpha same tail here", "", "", "", "")
+    let r2 = make_rec("api", "error", "beta same tail here", "", "", "", "")
+    miner_observe(mut m, r1)
+    miner_observe(mut m, r2)
+    assert m.clusters.len() == 2u64
+
+    // Three similar observations pick the closest exact match and exercise similarity fallback in miner_assign.
+    let m2 = miner_new()
+    let s1 = make_rec("api", "error", "read db shard one now", "", "", "", "")
+    let s2 = make_rec("api", "error", "read cache node two now", "", "", "", "")
+    let s3 = make_rec("api", "error", "read db shard three now", "", "", "", "")
+    miner_observe(mut m2, s1)
+    miner_observe(mut m2, s2)
+    miner_observe(mut m2, s3)
+    assert m2.clusters.len() == 2u64
+    assert m2.clusters[0u64].template == "read db shard <*> now"
+    miner_finalize(mut m2)
+    let fallback_rec = make_rec("api", "error", "read db shard four later", "", "", "", "")
+    assert miner_assign(m2, fallback_rec) == 0u64
+}
+
+test "diff checks bucket tier order, exact rates, mixed scores, and earliest anomaly preservation" {
+    let b0 = std.bytes.Bytes.new()
+    b0.push_str(make_repeated_ndjson("2026-12-23T13:00:00Z", "svc", "info", "steady ok", 5u64)?)
+    b0.push_str(make_repeated_ndjson("2026-12-23T13:01:00Z", "svc", "info", "partial quiet", 10u64)?)
+    b0.push_str(make_repeated_ndjson("2026-12-23T13:02:00Z", "svc", "warn", "asymmetric surge", 2u64)?)
+    b0.push_str(make_repeated_ndjson("2026-12-23T13:03:00Z", "smalldead", "info", "tiny drop", 2u64)?)
+    b0.push_str(make_repeated_ndjson("2026-12-23T13:04:00Z", "svc", "info", "weak split", 1u64)?)
+
+    let b1 = std.bytes.Bytes.new()
+    b1.push_str(make_repeated_ndjson("2026-12-22T14:00:00Z", "svc", "info", "steady ok", 5u64)?)
+    b1.push_str(make_repeated_ndjson("2026-12-22T14:01:00Z", "svc", "info", "partial quiet", 10u64)?)
+    b1.push_str(make_repeated_ndjson("2026-12-22T14:02:00Z", "svc", "warn", "asymmetric surge", 4u64)?)
+    b1.push_str(make_repeated_ndjson("2026-12-22T14:03:00Z", "svc", "fatal", "mixed up hot", 100u64)?)
+    b1.push_str(make_repeated_ndjson("2026-12-22T14:04:00Z", "svc", "error", "mixed down hot", 20u64)?)
+
+    let inc = std.bytes.Bytes.new()
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:00Z", "svc", "info", "steady ok", 5u64)?)
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:01Z", "svc", "fatal", "mixed up hot", 50u64)?)
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:02Z", "svc", "info", "earliest agreed new", 1u64)?)
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:05Z", "svc", "info", "partial quiet", 1u64)?)
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:06Z", "svc", "warn", "asymmetric surge", 20u64)?)
+    inc.push_str(make_repeated_ndjson("2026-12-23T14:00:07Z", "svc", "info", "weak split", 1u64)?)
+
+    let cfg = DiffConfig {
+        baseline_secs_override: 120.0f64,
+        incident_secs_override: 120.0f64,
+        include_stable: true,
+    }
+    let rep = run_diff(
+        [parse_ndjson_content("b0.ndjson", b0.to_str()?), parse_ndjson_content("b1.ndjson", b1.to_str()?)],
+        parse_ndjson_content("inc.ndjson", inc.to_str()?),
+        cfg,
+    )
+
+    // Small dropped service (< 5 baseline lines) must not emit zero-log caveat.
+    for sv in rep.service_volumes {
+        if sv.service == "smalldead" {
+            assert sv.pipeline_caveat == ""
+        }
+    }
+
+    // Verify tier ordering: agreed anomalies (tier 0) strictly before mixed (tier 1) strictly before stable (tier 2).
+    let max_tier0: u64 = 0u64
+    let min_tier1: u64 = 999u64
+    let max_tier1: u64 = 0u64
+    let min_tier2: u64 = 999u64
+    for i in 0u64..rep.groups.len() {
+        let g = rep.groups[i]
+        if g.bucket == "new" || g.bucket == "surged" || g.bucket == "quiet" {
+            if i > max_tier0 { max_tier0 = i }
+        } else if g.bucket == "mixed" {
+            if i < min_tier1 { min_tier1 = i }
+            if i > max_tier1 { max_tier1 = i }
+        } else {
+            if i < min_tier2 { min_tier2 = i }
+        }
+        if g.template == "asymmetric surge" {
+            assert g.bucket == "surged"
+            assert g.base_rate_per_min == 1.5f64
+            assert g.inc_rate_per_min == 10.0f64
+            assert g.score == 11.68f64
+        }
+        if g.template == "partial quiet" {
+            assert g.bucket == "quiet"
+            assert g.score == 4.93f64
+        }
+        if g.template == "mixed up hot" {
+            assert g.bucket == "mixed"
+            assert g.score == 12.46f64
+        }
+        if g.template == "mixed down hot" {
+            assert g.bucket == "mixed"
+            assert g.score == 5.33f64
+        }
+        if g.template == "weak split" {
+            assert g.bucket == "stable"
+        }
+    }
+    assert max_tier0 < min_tier1
+    assert max_tier1 < min_tier2
+
+    // With top=2, the earliest agreed anomaly ("earliest agreed new") must be preserved over earlier mixed/stable rows.
+    let rep_top = run_diff(
+        [parse_ndjson_content("b0.ndjson", b0.to_str()?), parse_ndjson_content("b1.ndjson", b1.to_str()?)],
+        parse_ndjson_content("inc.ndjson", inc.to_str()?),
+        DiffConfig { top: 2u64, baseline_secs_override: 120.0f64, incident_secs_override: 120.0f64, include_stable: true },
+    )
+    assert rep_top.summary.omitted_by_top == 1u64
+    let kept_earliest = for g in rep_top.groups {
+        if g.template == "earliest agreed new" { break true }
+    } else {
+        false
+    }
+    assert kept_earliest
+    assert rep_top.summary.high_ranked_ids == ["S1", "N1"]
+}
+
+test "render checks exact formatting, close-count folding, window ratio threshold, loudest priority, and tail colors" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    b.push_str("{\"ts\":\"2026-12-23T13:10:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    for i in 0u64..10u64 {
+        b.push_str("{\"ts\":\"2026-12-23T13:0${i % 6u64}:00Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync alpha\"}\n")
+        b.push_str("{\"ts\":\"2026-12-23T13:0${i % 6u64}:10Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync beta\"}\n")
+        b.push_str("{\"ts\":\"2026-12-23T13:0${i % 6u64}:20Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync gamma\"}\n")
+    }
+    b.push_str("{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"warn\",\"msg\":\"slow db query\"}\n")
+
+    let inc = std.bytes.Bytes.new()
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    // 50 info hits vs 2 error hits: loudest must pick the error group, not info.
+    for _i in 0u64..50u64 {
+        inc.push_str("{\"ts\":\"2026-12-23T14:00:01Z\",\"service\":\"noisy\",\"level\":\"info\",\"msg\":\"chatty info\"}\n")
+    }
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"generic crash on worker\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"generic crash on worker\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:03Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"RuntimeException while decoding\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:03Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"RuntimeException while decoding\"}\n")
+    // Quiet groups on worker: alpha and beta 15s apart fold; gamma 50s later stays separate.
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:10Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync alpha\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:25Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync beta\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:01:20Z\",\"service\":\"worker\",\"level\":\"info\",\"msg\":\"sync gamma\"}\n")
+    // Early singleton info (10s after first error) stays visible; late singleton info (60s after) goes to NOT SHOWN.
+    inc.push_str("{\"ts\":\"2026-12-23T14:00:12Z\",\"service\":\"early\",\"level\":\"info\",\"msg\":\"early single\"}\n")
+    inc.push_str("{\"ts\":\"2026-12-23T14:01:15Z\",\"service\":\"late\",\"level\":\"info\",\"msg\":\"late single\"}\n")
+    // Surged warn group.
+    for _s in 0u64..5u64 {
+        inc.push_str("{\"ts\":\"2026-12-23T14:00:08Z\",\"service\":\"api\",\"level\":\"warn\",\"msg\":\"slow db query\"}\n")
+    }
+    // End window at +11m00s (1.1x of 10m baseline -> windows_differ must be false!).
+    inc.push_str("{\"ts\":\"2026-12-23T14:11:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", b.to_str()?)],
+        parse_ndjson_content("i.ndjson", inc.to_str()?),
+        DiffConfig {},
+    )
+    let card = render_story_report(rep, false)
+    assert card.contains("LOUDEST        api, 2x")
+    assert card.contains("RuntimeException while decoding")
+    assert card.contains("slow db query (1->5)")
+    assert !card.contains("/m,")
+    assert card.contains("early single")
+    assert !card.contains("late single")
+    assert card.contains("NOT SHOWN")
+    assert card.contains("last error 10m57s before log ends")
+
+    let colored = render_story_report(rep, true)
+    let esc = std.bytes.Bytes.new()
+    esc.push_byte(27u8)
+    let e = esc.to_str()?
+    assert colored.contains("${e}[1;31m     2${e}[0m")
+    assert colored.contains("${e}[1;33m     5${e}[0m")
+    assert colored.contains("${e}[1m    50${e}[0m")
+    assert colored.contains("${e}[2mlast error 10m57s before log ends${e}[0m")
+
+    let txt = render_text_report(rep, TextRenderOptions { timeline_order: false, color: true })
+    assert txt.contains("${e}[36mnew   ${e}[0m")
+    assert txt.contains("${e}[33msurged${e}[0m")
+    assert txt.contains("${e}[33mquiet ${e}[0m")
+    assert txt.contains("${e}[31merror${e}[0m")
+    assert txt.contains("${e}[33mwarn ${e}[0m")
+    assert txt.contains("${e}[2minfo ${e}[0m")
+    assert txt.contains("baseline=33 lines, incident=66 lines")
+}
+

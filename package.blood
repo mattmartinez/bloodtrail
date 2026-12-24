@@ -2,5 +2,6 @@ Package {
     name: "bloodtrail"
     version: "0.1.0"
     entry: "bloodtrail.main"
+    caps: [.Env, .Fs, .Stdio]
     ffi: Ffi { symbols: ["bloodtrail_wasm_exec"] }
 }
