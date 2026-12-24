@@ -497,10 +497,28 @@ priv struct VisibleBeats {
     pub not_shown_ids: Vec<str>,
 }
 
-priv fn render_empty_story_body(mut out: std.bytes.Bytes, mixed_groups: [ReceiptGroup], color: bool) {
+priv fn status_label(st: DiffStatus) -> str {
+    match st {
+        DiffStatus.ok => "ok"
+        DiffStatus.no_data => "no_data"
+        DiffStatus.unrecognized_format => "unrecognized_format"
+        DiffStatus.partial_window => "partial_window"
+    }
+}
+
+priv fn push_status_banner(mut out: std.bytes.Bytes, s: DiffSummary, color: bool) {
+    if s.status == DiffStatus.ok { return }
+    let lbl = status_label(s.status)
+    let detail = if s.status_reason.is_empty() { lbl } else { "$lbl: ${s.status_reason}" }
+    out.push_str("${paint("STATUS", "1;31", color)}         ${paint(detail, "31", color)}\n")
+}
+
+priv fn render_empty_story_body(mut out: std.bytes.Bytes, s: DiffSummary, mixed_groups: [ReceiptGroup], color: bool) {
     out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none", "2", color)}\n")
     out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none", "2", color)}\n\n")
-    if mixed_groups.is_empty() {
+    if s.status == DiffStatus.no_data || s.status == DiffStatus.unrecognized_format {
+        out.push_str("Cannot confirm healthy logs (${status_label(s.status)}: ${s.status_reason}).\n")
+    } else if mixed_groups.is_empty() {
         out.push_str("No new, surged, or quiet log groups matched current thresholds.\n")
     } else {
         out.push_str("No agreed new, surged, or quiet log groups matched across all baselines.\n\n")
@@ -763,6 +781,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let out = std.bytes.Bytes.new()
     let (inc_hdr, windows_differ) = format_incident_header(rep, color)
     out.push_str(inc_hdr)
+    push_status_banner(mut out, rep.summary, color)
 
     let anomalies: Vec<ReceiptGroup> = []
     let mixed_groups: Vec<ReceiptGroup> = []
@@ -775,7 +794,7 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     }
 
     if anomalies.is_empty() {
-        render_empty_story_body(mut out, mixed_groups.view_of(), color)
+        render_empty_story_body(mut out, rep.summary, mixed_groups.view_of(), color)
         return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
     }
 
@@ -801,6 +820,27 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
 
     push_story_footer(mut out, rep, mixed_groups.view_of(), visible.not_shown_ids, color)
     try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+}
+
+priv fn push_text_service_caveats(mut out: std.bytes.Bytes, volumes: [ServiceVolume], color: bool) {
+    let wrote_cav = false
+    for sv in volumes {
+        if sv.pipeline_caveat.is_empty() { continue }
+        if !wrote_cav {
+            out.push_str("\n${paint("Service caveats:", "1;33", color)}\n")
+            wrote_cav = true
+        }
+        let cav_line = "${sv.service}: base=${sv.base_lines} inc=${sv.inc_lines} (${sv.pipeline_caveat})"
+        out.push_str("  ${paint(cav_line, "33", color)}\n")
+    }
+}
+
+priv fn push_empty_text_body(mut out: std.bytes.Bytes, s: DiffSummary) {
+    if s.status == DiffStatus.no_data || s.status == DiffStatus.unrecognized_format {
+        out.push_str("\nCannot confirm healthy logs (${status_label(s.status)}: ${s.status_reason}).\n")
+    } else {
+        out.push_str("\nNo anomalous groups matched current thresholds.\n")
+    }
 }
 
 pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
@@ -830,23 +870,13 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     let stable_s = paint("stable=${s.stable_groups}", "2", color)
     let mixed_s = if s.mixed_groups > 0u64 { ", ${paint("mixed=${s.mixed_groups}", "33", color)}" } else { "" }
     out.push_str("$title baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
+    push_status_banner(mut out, s, color)
     let cut_s = if s.omitted_by_top > 0u64 { " | cut_by_top=${s.omitted_by_top}" } else { "" }
     out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s$mixed_s, $stable_s) | sort=$order_label$cut_s\n")
-
-    let wrote_cav = false
-    for sv in rep.service_volumes {
-        if !sv.pipeline_caveat.is_empty() {
-            if !wrote_cav {
-                out.push_str("\n${paint("Service caveats:", "1;33", color)}\n")
-                wrote_cav = true
-            }
-            let cav_line = "${sv.service}: base=${sv.base_lines} inc=${sv.inc_lines} (${sv.pipeline_caveat})"
-            out.push_str("  ${paint(cav_line, "33", color)}\n")
-        }
-    }
+    push_text_service_caveats(mut out, rep.service_volumes.view_of(), color)
 
     if rep.groups.is_empty() {
-        out.push_str("\nNo anomalous groups matched current thresholds.\n")
+        push_empty_text_body(mut out, s)
         return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
     }
 

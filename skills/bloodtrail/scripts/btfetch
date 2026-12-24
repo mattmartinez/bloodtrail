@@ -58,6 +58,11 @@ def escape_logql_val(v: str) -> str:
     return v.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def escape_logql_regex(v: str) -> str:
+    escaped = re.sub(r"([\\.+*?()|\[\]{}^$])", r"\\\1", v)
+    return escape_logql_val(escaped)
+
+
 def build_queries(
     service: str,
     service_label: str,
@@ -69,7 +74,7 @@ def build_queries(
     targets = [service] + [s for s in extra_services if s and s != service]
     queries = [f'{{{ns_part}{service_label}="{escape_logql_val(svc)}"}}' for svc in targets]
     if ns:
-        excl = "|".join(re.escape(s) for s in targets)
+        excl = "|".join(escape_logql_regex(s) for s in targets)
         queries.append(
             f'{{{ns_label}="{escape_logql_val(ns)}", {service_label}!~"{excl}"}} |~ "(?i)(error|err|warn|fatal|panic|exception|traceback|unavailable|timeout)"'
         )
@@ -232,13 +237,13 @@ def resolve_bloodtrail_cmd(explicit_bin: str) -> list[str]:
 def compute_windows(
     alert_utc: dt.datetime,
     now_utc: dt.datetime,
-    window_mins: int,
+    window_secs: int,
     before_deploy_utc: dt.datetime | None,
     include_yesterday: bool,
 ) -> tuple[tuple[dt.datetime, dt.datetime], list[tuple[str, dt.datetime, dt.datetime]]]:
-    lead_in = dt.timedelta(minutes=5)
-    inc_start = alert_utc - lead_in
-    desired_end = inc_start + dt.timedelta(minutes=window_mins)
+    lead_in_secs = min(300, max(60, window_secs // 5))
+    inc_start = alert_utc - dt.timedelta(seconds=lead_in_secs)
+    desired_end = inc_start + dt.timedelta(seconds=window_secs)
     inc_end = min(desired_end, now_utc)
     if inc_end <= inc_start:
         inc_end = inc_start + dt.timedelta(seconds=MIN_WINDOW_SECS)
@@ -267,28 +272,38 @@ def run_btfetch(args: argparse.Namespace) -> int:
     ns_label = args.ns_label or os.environ.get("BLOODTRAIL_NS_LABEL") or "namespace"
     queries = build_queries(args.service, service_label, args.ns or "", ns_label, args.with_services or [])
 
+    requested_secs = max(MIN_WINDOW_SECS, args.window * 60)
     (inc_start, inc_end), baselines = compute_windows(
         alert_utc,
         now_utc,
-        args.window,
+        requested_secs,
         before_deploy_utc,
         not args.no_yesterday,
     )
 
     inc_secs = int((inc_end - inc_start).total_seconds())
+    initial_secs = inc_secs
+    last_est: int | None = None
     if not args.skip_count_check:
-        while inc_secs > MIN_WINDOW_SECS:
-            est = count_window_lines(base_url, headers, queries, to_ns(inc_start), to_ns(inc_end))
-            if est <= args.max_lines:
+        while True:
+            last_est = count_window_lines(base_url, headers, queries, to_ns(inc_start), to_ns(inc_end))
+            if last_est <= args.max_lines or inc_secs <= MIN_WINDOW_SECS:
                 break
             new_secs = max(MIN_WINDOW_SECS, inc_secs // 2)
-            inc_end = inc_start + dt.timedelta(seconds=new_secs)
-            new_dur = dt.timedelta(seconds=new_secs)
-            baselines = [
-                (label, b_start, b_start + new_dur) if label == "yesterday" else (label, b_end - new_dur, b_end)
-                for (label, b_start, b_end) in baselines
-            ]
-            inc_secs = new_secs
+            (inc_start, inc_end), baselines = compute_windows(
+                alert_utc,
+                now_utc,
+                new_secs,
+                before_deploy_utc,
+                not args.no_yesterday,
+            )
+            inc_secs = int((inc_end - inc_start).total_seconds())
+
+    partial_window = (inc_secs < initial_secs) or (last_est is not None and last_est > args.max_lines)
+    if partial_window:
+        sys.stderr.write(
+            f"btfetch: warning: partial_window (window={inc_secs}s vs requested={initial_secs}s, est_lines={last_est}, max_lines={args.max_lines})\n"
+        )
 
     work = tempfile.mkdtemp(prefix="bloodtrail_")
     os.chmod(work, 0o700)
@@ -319,7 +334,10 @@ def run_btfetch(args: argparse.Namespace) -> int:
         "namespace": args.ns or "",
         "service_label": service_label,
         "queries": queries,
+        "requested_window_secs": initial_secs,
         "window_secs": inc_secs,
+        "partial_window": partial_window,
+        "estimated_incident_lines": last_est,
         "incident": {
             "path": inc_path,
             "start": fmt_rfc3339(inc_start),
@@ -349,17 +367,19 @@ def run_btfetch(args: argparse.Namespace) -> int:
             str(args.top),
         ]
     )
+    if partial_window:
+        common_flags.append("--partial-window")
 
     receipts_path = os.path.join(work, "receipts.json")
-    json_proc = subprocess.run(bt_cmd + ["--compact"] + common_flags, capture_output=True, text=True)
-    if json_proc.returncode != 0:
+    json_proc = subprocess.run(bt_cmd + ["--compact", "--timeline"] + common_flags, capture_output=True, text=True)
+    if json_proc.returncode not in (0, 3):
         sys.stderr.write(json_proc.stderr)
         return json_proc.returncode
     with open(receipts_path, "w", encoding="utf-8") as f:
         f.write(json_proc.stdout)
 
     story_proc = subprocess.run(bt_cmd + ["--format", "story"] + common_flags, capture_output=True, text=True)
-    if story_proc.returncode != 0:
+    if story_proc.returncode not in (0, 3):
         sys.stderr.write(story_proc.stderr)
         return story_proc.returncode
 
@@ -371,7 +391,7 @@ def run_btfetch(args: argparse.Namespace) -> int:
     print(f"meta={meta_path}")
     print()
     sys.stdout.write(story_proc.stdout)
-    return 0
+    return json_proc.returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -388,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grafana-url", default="", help="Grafana base URL (overrides BLOODTRAIL_GRAFANA_URL)")
     ap.add_argument("--loki-uid", default="", help="Grafana Loki datasource UID (overrides BLOODTRAIL_LOKI_UID)")
     ap.add_argument("--loki-addr", default="", help="Direct Loki base URL (overrides LOKI_ADDR)")
-    ap.add_argument("--max-lines", type=int, default=40000, help="Shorten window when incident exceeds this line count (default: 40000)")
+    ap.add_argument("--max-lines", type=int, default=200000, help="Shorten window when incident exceeds this line count (default: 200000)")
     ap.add_argument("--skip-count-check", action="store_true", help="Skip pre-flight count_over_time line count query")
     ap.add_argument("--top", type=int, default=40, help="Pass --top to bloodtrail (default: 40)")
     ap.add_argument("--bloodtrail-bin", default="", help="Explicit path to bloodtrail binary or wrapper")

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.3
+
+### Changes
+
+- Refuse false all-clears by adding explicit `summary.status` (`ok`, `no_data`, `unrecognized_format`, and `partial_window`) in `bloodtrail/v0.5`, printing a `STATUS` banner in text and story views, and exiting `3` whenever input coverage is empty, unreadable, or shortened.
+- Add `first_changed_id` and `earliest_changed_ids` to `DiffSummary`, and update `skills/bloodtrail/SKILL.md` so agents run `bloodtrail --compact --timeline` silently and answer in under 150 words of plain English without pasting the terminal ASCII card by default.
+- Parse AWS CloudTrail JSON fields (`eventTime`, `eventSource`, `eventName`, `errorCode`, `errorMessage`, and `requestID`), preserve multi-line `.NET` detail and exception lines on single entries, and fold multi-entry Loki stack traces back onto their parent record while preferring application `.cs` frames over `System.*` frames.
+- Fix template bucket drift in `template.blood` by keying anchors with their token position and removing the silent cluster-zero fallback in `miner_assign`, and add path-aware URL segment merging so letter-only path IDs collapse instead of creating new groups per request.
+- Fix `btfetch` LogQL regex escaping for hyphenated and dotted service names under `--ns`, raise default `--max-lines` from `40000` to `200000`, keep post-alert minutes when shortening windows, pass `--partial-window` and `--timeline`, and propagate exit code `3`.
+
 ## v0.1.2
 
 ### Changes

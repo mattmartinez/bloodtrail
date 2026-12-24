@@ -298,15 +298,71 @@ priv fn is_wildcard(tok: str) -> bool {
         tok == "<PID>" || tok == "<ID>"
 }
 
+priv fn bucket_anchor_token(tok: str) -> str {
+    if !tok.starts_with("/") {
+        return tok.clone()
+    }
+    let parts = tok.split("/")
+    if parts.len() >= 3u64 && !parts[1u64].is_empty() {
+        return "/${parts[1u64]}/*"
+    }
+    tok.clone()
+}
+
 priv fn bucket_key(struct_key: str, tokens: [str]) -> str {
     let anchor = "<*>"
-    for t in tokens {
-        if !is_wildcard(t) {
-            anchor = t.clone()
+    let anchor_idx: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        if !is_wildcard(tokens[i]) {
+            anchor = bucket_anchor_token(tokens[i])
+            anchor_idx = i
             break
         }
     }
-    "$struct_key|${tokens.len()}|$anchor"
+    "$struct_key|${tokens.len()}|$anchor_idx:$anchor"
+}
+
+priv fn path_segments_compatible(a: str, b: str) -> bool {
+    if !a.starts_with("/") || !b.starts_with("/") { return false }
+    let pa = a.split("/")
+    let pb = b.split("/")
+    if pa.len() != pb.len() || pa.len() < 3u64 { return false }
+    if pa[1u64] != pb[1u64] { return false }
+    let segs = pa.len() - 1u64
+    let matched: u64 = 0u64
+    for i in 1u64..pa.len() {
+        if pa[i] == pb[i] || pa[i] == "<*>" || pb[i] == "<*>" || pa[i] == "<ID>" || pb[i] == "<ID>" {
+            matched += 1u64
+        }
+    }
+    matched * 2u64 >= segs
+}
+
+priv fn path_token_matches(template_tok: str, msg_tok: str) -> bool {
+    if !template_tok.starts_with("/") || !msg_tok.starts_with("/") { return false }
+    let pa = template_tok.split("/")
+    let pb = msg_tok.split("/")
+    if pa.len() != pb.len() || pa.len() < 3u64 { return false }
+    for i in 1u64..pa.len() {
+        if pa[i] != pb[i] && pa[i] != "<*>" && pa[i] != "<ID>" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn merge_path_token(a: str, b: str) -> str {
+    let pa = a.split("/")
+    let pb = b.split("/")
+    let out: Vec<str> = []
+    for i in 0u64..pa.len() {
+        if pa[i] == pb[i] {
+            out.push(pa[i].clone())
+        } else {
+            out.push("<*>")
+        }
+    }
+    std.text.join(out, "/")
 }
 
 priv fn similarity_ok(a: [str], b: [str]) -> bool {
@@ -317,9 +373,7 @@ priv fn similarity_ok(a: [str], b: [str]) -> bool {
     for i in 0u64..a.len() {
         let ta = a[i]
         let tb = b[i]
-        if ta == tb {
-            matches += 1u64
-        } else if ta == "<*>" || tb == "<*>" {
+        if ta == tb || ta == "<*>" || tb == "<*>" || path_segments_compatible(ta, tb) {
             matches += 1u64
         }
         if !is_wildcard(ta) || !is_wildcard(tb) {
@@ -338,7 +392,7 @@ priv fn match_score(template_toks: [str], msg_toks: [str]) -> u64 {
         let mt = msg_toks[i]
         if tt == mt {
             score += 2u64
-        } else if tt == "<*>" {
+        } else if tt == "<*>" || path_token_matches(tt, mt) {
             score += 1u64
         } else {
             return 0u64
@@ -352,6 +406,8 @@ priv fn merge_tokens(a: [str], b: [str]) -> Vec<str> {
     for i in 0u64..a.len() {
         if a[i] == b[i] {
             out.push(a[i].clone())
+        } else if path_segments_compatible(a[i], b[i]) {
+            out.push(merge_path_token(a[i], b[i]))
         } else {
             out.push("<*>")
         }
@@ -463,6 +519,29 @@ pub fn miner_finalize(mut m: JointMiner) {
     m.buckets = new_buckets
 }
 
+priv fn scan_matching_cluster(m: JointMiner, sk: str, toks: [str]) -> u64 {
+    let best_cid: Option<u64> = .None
+    let best_score: u64 = 0u64
+    for cid in 0u64..m.clusters.len() {
+        if m.clusters[cid].struct_key != sk { continue }
+        let sc = match_score(m.clusters[cid].tokens.view_of(), toks)
+        if sc > best_score {
+            best_score = sc
+            best_cid = .Some(cid)
+        }
+    }
+    if best_cid is .Some(cid) {
+        return cid
+    }
+    for cid in 0u64..m.clusters.len() {
+        if m.clusters[cid].struct_key != sk { continue }
+        if similarity_ok(m.clusters[cid].tokens.view_of(), toks) {
+            return cid
+        }
+    }
+    m.clusters.len()
+}
+
 pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
     let sk = build_struct_key(rec)
     let toks = tokenize_and_mask(rec.message)
@@ -486,9 +565,6 @@ pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
                 return cid
             }
         }
-        if !ids.is_empty() {
-            return ids[0u64]
-        }
     }
-    0u64
+    scan_matching_cluster(m, sk, toks.view_of())
 }

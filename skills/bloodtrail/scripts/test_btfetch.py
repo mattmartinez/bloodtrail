@@ -191,7 +191,7 @@ class BtFetchTests(unittest.TestCase):
         shutil.rmtree(workdir, ignore_errors=True)
 
     def test_shortens_window_when_line_count_exceeds_max(self):
-        self.state.count_override = lambda q: 90000 if "[1800s]" in q else 5000
+        self.state.count_override = lambda q: 300000 if "[1800s]" in q else 5000
         env = os.environ.copy()
         env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
         bin_path = os.path.join(REPO_ROOT, "bloodtrail")
@@ -210,15 +210,89 @@ class BtFetchTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("partial_window", proc.stderr)
         workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
         try:
             with open(os.path.join(workdir, "meta.json"), encoding="utf-8") as f:
                 meta = json.loads(f.read())
             self.assertEqual(meta["window_secs"], 900)
+            self.assertTrue(meta["partial_window"])
+            self.assertEqual(meta["incident"]["start"], "2026-12-23T14:02:00Z")
+            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:17:00Z")
             yday = [b for b in meta["baselines"] if b["label"] == "yesterday"][0]
-            self.assertEqual(yday["start"], "2026-12-22T14:00:00Z")
-            self.assertEqual(yday["end"], "2026-12-22T14:15:00Z")
+            self.assertEqual(yday["start"], "2026-12-22T14:02:00Z")
+            self.assertEqual(yday["end"], "2026-12-22T14:17:00Z")
+            with open(os.path.join(workdir, "receipts.json"), encoding="utf-8") as f:
+                receipts = json.loads(f.read())
+            self.assertEqual(receipts["summary"]["status"], "partial_window")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_min_window_shortening_still_covers_post_alert_minutes(self):
+        self.state.count_override = lambda q: 500000
+        env = os.environ.copy()
+        env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
+        bin_path = os.path.join(REPO_ROOT, "bloodtrail")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                BTFETCH_PATH,
+                "payments",
+                "--at",
+                "2026-12-23T14:05:00Z",
+                "--no-yesterday",
+                "--bloodtrail-bin",
+                bin_path,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
+        try:
+            with open(os.path.join(workdir, "meta.json"), encoding="utf-8") as f:
+                meta = json.loads(f.read())
+            self.assertEqual(meta["window_secs"], 300)
+            self.assertEqual(meta["incident"]["start"], "2026-12-23T14:04:00Z")
+            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:09:00Z")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_hyphenated_service_with_ns_builds_valid_logql(self):
+        mod = load_btfetch()
+        queries = mod.build_queries("prod-datafaucet", "service_name", "prod", "namespace", ["api.v2"])
+        excl_q = queries[-1]
+        self.assertIn('service_name!~"prod-datafaucet|api\\\\.v2"', excl_q)
+        self.assertNotIn("\\-", excl_q)
+
+    def test_empty_loki_windows_propagate_no_data_nonzero(self):
+        env = os.environ.copy()
+        env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
+        bin_path = os.path.join(REPO_ROOT, "bloodtrail")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                BTFETCH_PATH,
+                "missing-service",
+                "--at",
+                "2026-12-23T14:05:00Z",
+                "--no-yesterday",
+                "--bloodtrail-bin",
+                bin_path,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
+        try:
+            with open(os.path.join(workdir, "receipts.json"), encoding="utf-8") as f:
+                receipts = json.loads(f.read())
+            self.assertEqual(receipts["summary"]["status"], "no_data")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

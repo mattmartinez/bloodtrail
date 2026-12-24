@@ -21,6 +21,14 @@ pub struct ServiceVolume {
     pub pipeline_caveat: str,
 }
 
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub enum DiffStatus {
+    ok,
+    no_data,
+    unrecognized_format,
+    partial_window,
+}
+
 @derive(std.Json, std.Eq, std.Show)
 pub struct FileStats {
     pub role: str,
@@ -29,6 +37,7 @@ pub struct FileStats {
     pub parsed_records: u64,
     pub continuation_lines: u64,
     pub fallback_lines: u64,
+    pub unrecognized_json_lines: u64,
     pub min_ts: str,
     pub max_ts: str,
     pub window_secs: f64,
@@ -69,6 +78,8 @@ pub struct ReceiptGroup {
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct DiffSummary {
+    pub status: DiffStatus,
+    pub status_reason: str,
     pub baseline_count: u64,
     pub total_clusters: u64,
     pub new_groups: u64,
@@ -81,6 +92,8 @@ pub struct DiffSummary {
     pub bin_secs: f64,
     pub incident_start_ts: str,
     pub incident_end_ts: str,
+    pub first_changed_id: str,
+    pub earliest_changed_ids: Vec<str>,
     pub high_ranked_ids: Vec<str>,
 }
 
@@ -105,6 +118,7 @@ pub struct DiffConfig {
     pub incident_secs_override: f64 = 0.0f64,
     pub include_stable: bool = false,
     pub timeline_order: bool = false,
+    pub partial_window: bool = false,
 }
 
 priv struct GroupAccum {
@@ -212,6 +226,7 @@ priv fn build_file_stats(role: str, f: ParsedLogFile, win_secs: f64) -> FileStat
         parsed_records: f.records.len(),
         continuation_lines: f.continuation_lines,
         fallback_lines: f.fallback_lines,
+        unrecognized_json_lines: f.unrecognized_json_lines,
         min_ts: min_s,
         max_ts: max_s,
         window_secs: round2(win_secs),
@@ -915,6 +930,55 @@ priv fn detect_mismatches(groups: [ReceiptGroup], out_cids: [u64], accums: [Grou
     mismatches
 }
 
+priv fn collect_earliest_changed_ids(groups: [ReceiptGroup]) -> Vec<str> {
+    let agreed: Vec<ReceiptGroup> = []
+    for g in groups {
+        if g.bucket != "stable" && g.bucket != "mixed" {
+            agreed.push(g.clone())
+        }
+    }
+    agreed.sort_by({ a, b => cmp_receipts_time(a, b) })
+    let out: Vec<str> = []
+    let cap = if agreed.len() < 8u64 { agreed.len() } else { 8u64 }
+    for i in 0u64..cap {
+        out.push(agreed[i].id.clone())
+    }
+    out
+}
+
+priv fn evaluate_diff_status(
+    baselines: [ParsedLogFile],
+    incident: ParsedLogFile,
+    counts: BucketCounts,
+    cfg: DiffConfig,
+) -> (DiffStatus, str) {
+    let total_base_records: u64 = 0u64
+    let total_unrecognized: u64 = incident.unrecognized_json_lines
+    for b in baselines {
+        total_base_records += b.records.len()
+        total_unrecognized += b.unrecognized_json_lines
+    }
+    let inc_records = incident.records.len()
+    let total_records = total_base_records + inc_records
+
+    if total_base_records == 0u64 && inc_records == 0u64 {
+        return (DiffStatus.no_data, "no log records parsed from baseline or incident")
+    }
+    if total_base_records == 0u64 {
+        return (DiffStatus.no_data, "baseline files have no log records")
+    }
+    if inc_records == 0u64 && counts.quiet_cnt == 0u64 && counts.mixed_cnt == 0u64 {
+        return (DiffStatus.no_data, "incident file has no log records and baseline has too few hits to confirm silence")
+    }
+    if total_records > 0u64 && total_unrecognized * 2u64 >= total_records {
+        return (DiffStatus.unrecognized_format, "JSON records lack recognized message, event, or error fields")
+    }
+    if cfg.partial_window {
+        return (DiffStatus.partial_window, "input logs cover only a partial or shortened window")
+    }
+    (DiffStatus.ok, "")
+}
+
 pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: DiffConfig) -> DiffReport {
     let n_base = baselines.len()
     let n_bins: u64 = 12u64
@@ -938,6 +1002,9 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     let scored = build_scored_candidates(miner, pass, base_secs.view_of(), total_base_secs, incident, inc_secs, n_bins, cfg)
     let selected = select_and_label_groups(scored.candidates.view_of(), cfg, scored.counts)
     let mismatches = detect_mismatches(selected.groups.view_of(), selected.cids.view_of(), pass.accums.view_of())
+    let earliest_ids = collect_earliest_changed_ids(selected.groups.view_of())
+    let first_changed_id = if earliest_ids.is_empty() { "" } else { earliest_ids[0u64].clone() }
+    let (status, status_reason) = evaluate_diff_status(baselines.view_of(), incident, scored.counts, cfg)
 
     let out_groups = selected.groups
     if cfg.timeline_order {
@@ -945,9 +1012,11 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
     }
 
     DiffReport {
-        schema_version: "bloodtrail/v0.4",
+        schema_version: "bloodtrail/v0.5",
         files: files,
         summary: DiffSummary {
+            status: status,
+            status_reason: status_reason,
             baseline_count: n_base,
             total_clusters: miner.clusters.len(),
             new_groups: scored.counts.new_cnt,
@@ -960,6 +1029,8 @@ pub fn run_diff(baselines: Vec<ParsedLogFile>, incident: ParsedLogFile, cfg: Dif
             bin_secs: round2(inc_secs / n_bins.to_f64()),
             incident_start_ts: format_opt_ts(incident.min_ts_ns),
             incident_end_ts: format_opt_ts(incident.max_ts_ns),
+            first_changed_id: first_changed_id,
+            earliest_changed_ids: earliest_ids,
             high_ranked_ids: selected.high_ids,
         },
         service_volumes: service_volumes,

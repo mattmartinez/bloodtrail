@@ -789,3 +789,138 @@ test "multi-baseline compares per baseline, separates mixed into footer, and sho
     assert card_restart.contains("BASELINES DISAGREE  datafaucet: M1")
     assert card_restart.contains("(0,23->0)")
 }
+
+test "reports no_data, unrecognized_format, and partial_window with nonzero exit" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("empty_b.ndjson", "")?
+        std.sys.write_text("empty_i.ndjson", "")?
+        let rc_empty = run_cli(["--format", "story", "-b", "empty_b.ndjson", "-i", "empty_i.ndjson"])
+        assert rc_empty == 3u8
+        let out_empty = std.sys.Stdio.Capture.stdout_text()?
+        assert out_empty.contains("STATUS")
+        assert out_empty.contains("no_data")
+        assert !out_empty.contains("No new, surged, or quiet log groups matched")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("unk_b.ndjson", "{\"foo\":1,\"bar\":2}\n{\"foo\":3,\"bar\":4}\n")?
+        std.sys.write_text("unk_i.ndjson", "{\"foo\":5,\"bar\":6}\n{\"foo\":7,\"bar\":8}\n")?
+        let rc_unk = run_cli(["--compact", "-b", "unk_b.ndjson", "-i", "unk_i.ndjson"])
+        assert rc_unk == 3u8
+        let rep_unk = std.json.decode<DiffReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_unk.summary.status == DiffStatus.unrecognized_format
+        std.sys.Stdio.Capture.clear_stdout()
+
+        std.sys.write_text("ok_b.ndjson", "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")?
+        std.sys.write_text("ok_i.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n")?
+        let rc_part = run_cli(["--compact", "--partial-window", "-b", "ok_b.ndjson", "-i", "ok_i.ndjson"])
+        assert rc_part == 3u8
+        let rep_part = std.json.decode<DiffReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert rep_part.summary.status == DiffStatus.partial_window
+    }
+}
+
+test "parses CloudTrail events and single-entry plus multi-entry dotnet exceptions" {
+    let ct_base = """
+{"eventTime":"2026-12-23T13:00:01Z","eventSource":"ecs.amazonaws.com","eventName":"DescribeServices"}
+{"eventTime":"2026-12-23T13:01:01Z","eventSource":"ecs.amazonaws.com","eventName":"DescribeServices"}
+"""
+    let ct_inc = """
+{"eventTime":"2026-12-23T14:00:01Z","eventSource":"ecs.amazonaws.com","eventName":"DescribeServices"}
+{"eventTime":"2026-12-23T14:00:05Z","eventSource":"ecs.amazonaws.com","eventName":"UpdateService"}
+{"eventTime":"2026-12-23T14:00:10Z","eventSource":"ecs.amazonaws.com","eventName":"StopTask","errorCode":"AccessDenied","errorMessage":"User is not authorized"}
+"""
+    let ct_rep = run_diff(
+        [parse_ndjson_content("ct_b.ndjson", ct_base)],
+        parse_ndjson_content("ct_i.ndjson", ct_inc),
+        DiffConfig {},
+    )
+    assert ct_rep.summary.status == DiffStatus.ok
+    assert ct_rep.summary.new_groups == 2u64
+    let saw_update = false
+    let saw_denied = false
+    for g in ct_rep.groups {
+        if g.event == "UpdateService" && g.service == "ecs.amazonaws.com" { saw_update = true }
+        if g.event == "StopTask" && g.error_type == "AccessDenied" && g.level == "error" { saw_denied = true }
+    }
+    assert saw_update
+    assert saw_denied
+
+    let dn_single = """
+{"ts":"2026-12-23T14:00:01Z","service":"cartservice","level":"","msg":"info: Grpc.AspNetCore.Server.ServerCallHandler[7]\\n      Error status code 'FailedPrecondition' with detail 'System.OverflowException: Value was too large'\\n         at System.Number.ThrowOverflowException()\\n         at cartservice.RedisCartStore.AddItemAsync() in /app/RedisCartStore.cs:line 54"}
+"""
+    let p_single = parse_ndjson_content("dn_single.ndjson", dn_single)
+    assert p_single.records.len() == 1u64
+    assert p_single.records[0u64].level == "error"
+    assert p_single.records[0u64].message.contains("System.OverflowException")
+    assert p_single.records[0u64].top_frame.contains("RedisCartStore.cs:line 54")
+
+    let dn_loki = """
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"info: Grpc.AspNetCore.Server.ServerCallHandler[7]"}
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"      Error status code 'FailedPrecondition' with detail 'System.OverflowException: Value was too large'"}
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"         at System.Number.ThrowOverflowException()"}
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"         at System.Int32.Parse(String s)"}
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"         at cartservice.RedisCartStore.AddItemAsync() in /app/RedisCartStore.cs:line 54"}
+{"ts":"2026-12-23T14:00:01Z","labels":{"service":"cartservice"},"line":"   --- End of inner exception stack trace ---"}
+"""
+    let p_loki = parse_ndjson_content("dn_loki.ndjson", dn_loki)
+    assert p_loki.records.len() == 1u64
+    assert p_loki.continuation_lines == 5u64
+    assert p_loki.records[0u64].level == "error"
+    assert p_loki.records[0u64].message.contains("System.OverflowException")
+    assert p_loki.records[0u64].top_frame.contains("RedisCartStore.cs:line 54")
+}
+
+test "keeps merged templates off cluster zero, collapses letter-only URL paths, and tracks first changed" {
+    let base_buf = std.bytes.Bytes.new()
+    base_buf.push_str(make_repeated_ndjson("2026-12-23T13:00:00Z", "svc", "info", "healthy heartbeat", 10u64)?)
+    let inc_buf = std.bytes.Bytes.new()
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:00:00Z", "svc", "info", "healthy heartbeat", 10u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:00:05Z", "svc", "info", "42 alpha one two three four", 20u64)?)
+    inc_buf.push_str(make_repeated_ndjson("2026-12-23T14:00:06Z", "svc", "info", "alpha beta one two three four", 20u64)?)
+    let rep_merge = run_diff(
+        [parse_ndjson_content("mb.ndjson", base_buf.to_str()?)],
+        parse_ndjson_content("mi.ndjson", inc_buf.to_str()?),
+        DiffConfig { baseline_secs_override: 60.0f64, incident_secs_override: 60.0f64 },
+    )
+    assert rep_merge.summary.new_groups == 2u64
+    assert rep_merge.summary.surged_groups == 0u64
+    for g in rep_merge.groups {
+        assert g.template != "healthy heartbeat"
+        assert g.inc_count == 20u64
+    }
+
+    let words = [
+        "alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy",
+        "karl", "liam", "mia", "noah", "olivia", "peggy", "quinn", "ruth", "sybil", "trent",
+    ]
+    let path_b = std.bytes.Bytes.new()
+    let path_i = std.bytes.Bytes.new()
+    for i in 0u64..words.len() {
+        let w = words[i]
+        path_b.push_str("{\"ts\":\"2026-12-23T13:00:0${i % 10u64}Z\",\"service\":\"web\",\"level\":\"info\",\"path\":\"/users/$w\",\"msg\":\"ok\"}\n")
+        path_i.push_str("{\"ts\":\"2026-12-23T14:00:0${i % 10u64}Z\",\"service\":\"web\",\"level\":\"info\",\"path\":\"/users/${w}x\",\"msg\":\"ok\"}\n")
+    }
+    let rep_path = run_diff(
+        [parse_ndjson_content("pb.ndjson", path_b.to_str()?)],
+        parse_ndjson_content("pi.ndjson", path_i.to_str()?),
+        DiffConfig {},
+    )
+    assert rep_path.summary.status == DiffStatus.ok
+    assert rep_path.summary.new_groups == 0u64
+    assert rep_path.summary.total_clusters == 1u64
+
+    let fc_base = "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"frontend\",\"level\":\"info\",\"msg\":\"ok\"}\n"
+    let fc_inc = std.bytes.Bytes.new()
+    fc_inc.push_str("{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"frontend\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+    fc_inc.push_str("{\"ts\":\"2026-12-23T14:00:05Z\",\"service\":\"adservice\",\"level\":\"info\",\"msg\":\"shutting down server\"}\n")
+    fc_inc.push_str(make_repeated_ndjson("2026-12-23T14:00:10Z", "frontend", "error", "failed to retrieve ads", 50u64)?)
+    let rep_fc = run_diff(
+        [parse_ndjson_content("fcb.ndjson", fc_base)],
+        parse_ndjson_content("fci.ndjson", fc_inc.to_str()?),
+        DiffConfig {},
+    )
+    assert rep_fc.summary.first_changed_id == "N2"
+    assert rep_fc.summary.earliest_changed_ids.len() == 2u64
+    assert rep_fc.summary.earliest_changed_ids[0u64] == "N2"
+    assert rep_fc.summary.earliest_changed_ids[1u64] == "N1"
+}

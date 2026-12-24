@@ -22,8 +22,15 @@ pub struct ParsedLogFile {
     pub total_lines: u64,
     pub continuation_lines: u64,
     pub fallback_lines: u64,
+    pub unrecognized_json_lines: u64,
     pub min_ts_ns: Option<i64>,
     pub max_ts_ns: Option<i64>,
+}
+
+priv struct ParsedJsonEntry {
+    pub record: LogRecord,
+    pub raw_msg: str,
+    pub unrecognized: bool,
 }
 
 priv fn truncate_str(s: str, max_bytes: u64) -> str {
@@ -118,7 +125,7 @@ priv fn cursor_to_string(c: std.json.Cursor) -> Option<str> {
     }
 }
 
-priv fn first_field_str(obj: std.json.Cursor, keys: [str]) -> str {
+priv fn first_field_raw(obj: std.json.Cursor, keys: [str]) -> str {
     for k in keys {
         let got: Option<std.json.Cursor> = try {
             obj.get_field(k)?
@@ -127,14 +134,17 @@ priv fn first_field_str(obj: std.json.Cursor, keys: [str]) -> str {
         }
         if got is .Some(c) {
             if cursor_to_string(c) is .Some(raw_v) {
-                let v = raw_v.trim()
-                if !v.is_empty() {
-                    return v
+                if !raw_v.trim().is_empty() {
+                    return raw_v
                 }
             }
         }
     }
     ""
+}
+
+priv fn first_field_str(obj: std.json.Cursor, keys: [str]) -> str {
+    first_field_raw(obj, keys).trim()
 }
 
 priv fn opt_obj_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
@@ -165,10 +175,20 @@ priv fn first_from_two(primary: std.json.Cursor, sub: Option<std.json.Cursor>, k
     ""
 }
 
+priv fn first_raw_from_two(primary: std.json.Cursor, sub: Option<std.json.Cursor>, keys: [str]) -> str {
+    let a = first_field_raw(primary, keys)
+    if !a.is_empty() { return a }
+    if sub is .Some(s) {
+        return first_field_raw(s, keys)
+    }
+    ""
+}
+
 priv fn is_runtime_frame(line: str) -> bool {
     let l = std.text.ascii_lower_str(line)
     l.contains("runtime.") || l.contains("java.lang.") || l.contains("java.util.") ||
-        l.contains("node:internal") || l.contains("site-packages") || l.contains("usr/lib/python")
+        l.contains("node:internal") || l.contains("site-packages") || l.contains("usr/lib/python") ||
+        l.starts_with("at system.") || l.contains(" at system.")
 }
 
 pub fn extract_top_frame(text: str) -> str {
@@ -180,7 +200,7 @@ pub fn extract_top_frame(text: str) -> str {
         let looks_like_frame = t.starts_with("at ") || t.starts_with("File \"") ||
             t.contains(".go:") || t.contains(".rs:") || t.contains(".py:") ||
             t.contains(".ts:") || t.contains(".js:") || t.contains(".java:") ||
-            t.contains(".blood:")
+            t.contains(".cs:") || t.contains(".blood:")
         if looks_like_frame {
             let clean = truncate_str(t, 80u64)
             if fallback.is_empty() {
@@ -200,13 +220,62 @@ priv fn is_continuation_line(raw: str) -> bool {
     if first == 9u8 || first == 32u8 {
         let t = raw.trim()
         if t.starts_with("at ") || t.starts_with("File ") || t.starts_with("...") ||
-            t.starts_with("goroutine ") || t.contains(".go:") || t.contains(".py:") ||
-            t.contains(".java:") || t.contains(".ts:") || t.contains(".js:") {
+            t.starts_with("--- End of ") || t.starts_with("goroutine ") ||
+            t.contains(".go:") || t.contains(".py:") || t.contains(".java:") ||
+            t.contains(".cs:") || t.contains(".ts:") || t.contains(".js:") {
             return true
         }
     }
     let t = raw.trim()
-    t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):")
+    t.starts_with("Caused by:") || t.starts_with("Traceback (most recent call last):") ||
+        t.starts_with("--- End of ")
+}
+
+priv fn is_dotnet_category_header(msg: str) -> bool {
+    if msg.contains(" | ") { return false }
+    let low = std.text.ascii_lower_str(msg.trim())
+    let has_prefix = low.starts_with("info: ") || low.starts_with("fail: ") ||
+        low.starts_with("warn: ") || low.starts_with("crit: ") ||
+        low.starts_with("dbug: ") || low.starts_with("trce: ")
+    has_prefix && low.contains(".") && low.contains("[") && low.ends_with("]")
+}
+
+priv fn is_stack_frame_only(trimmed: str) -> bool {
+    trimmed.starts_with("at ") || trimmed.starts_with("File \"") ||
+        trimmed.starts_with("...") || trimmed.starts_with("--- End of ") ||
+        trimmed.starts_with("goroutine ")
+}
+
+priv fn summarize_multiline_msg(msg: str) -> str {
+    let trimmed = msg.trim()
+    if !trimmed.contains("\n") {
+        return trimmed
+    }
+    let first = ""
+    let detail = ""
+    let is_traceback = false
+    for raw in trimmed.lines() {
+        let ln = raw.trim()
+        if ln.is_empty() { continue }
+        if first.is_empty() {
+            first = ln.clone()
+            is_traceback = first.starts_with("Traceback (most recent call last)")
+            continue
+        }
+        if is_stack_frame_only(ln) { continue }
+        if is_traceback {
+            detail = ln.clone()
+            continue
+        }
+        let lvl = infer_level_from_msg(ln, "")
+        if detail.is_empty() && (is_dotnet_category_header(first) || lvl == "error" || lvl == "fatal" || ln.starts_with("Caused by:")) {
+            detail = ln.clone()
+        }
+    }
+    if detail.is_empty() || detail == first {
+        return first
+    }
+    "$first | $detail"
 }
 
 priv fn is_empty_error_value(after_colon: str) -> bool {
@@ -286,7 +355,83 @@ priv fn infer_level_from_msg(msg: str, error_type: str) -> str {
     "info"
 }
 
-priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
+priv struct FallbackMsgParts {
+    pub msg: str,
+    pub raw_path: str,
+    pub event: str,
+    pub error_type: str,
+}
+
+priv fn synthesize_fallback_msg(p: FallbackMsgParts) -> str {
+    let trimmed = p.msg.trim()
+    if !p.raw_path.is_empty() {
+        if trimmed.is_empty() { return p.raw_path.clone() }
+        if !trimmed.contains(p.raw_path) { return "${p.raw_path} $trimmed" }
+    }
+    if !trimmed.is_empty() { return p.msg.clone() }
+    if !p.event.is_empty() && !p.error_type.is_empty() { return "${p.event}: ${p.error_type}" }
+    if !p.event.is_empty() { return p.event.clone() }
+    p.error_type.clone()
+}
+
+priv struct JsonFields {
+    pub ts_ns: Option<i64>,
+    pub ts_str: str,
+    pub level_raw: str,
+    pub level: str,
+    pub event: str,
+    pub raw_path: str,
+    pub error_type: str,
+    pub status_code: str,
+    pub trace_id: str,
+    pub stack: str,
+    pub raw_msg: str,
+}
+
+priv fn apply_inner_json_payload(mut f: JsonFields) {
+    let msg_trim = f.raw_msg.trim()
+    if !msg_trim.starts_with("{") { return }
+    let inner_bytes = std.bytes.of_str(msg_trim)
+    let inner = std.json.Cursor.new(inner_bytes.view_of())
+    let inner_obj = try {
+        inner.kind()? == std.json.Kind.Object
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !inner_obj { return }
+
+    let imsg = first_field_raw(inner, ["msg", "message", "error", "err", "body", "errorMessage"])
+    if !imsg.is_empty() { f.raw_msg = imsg }
+    if f.level_raw.is_empty() {
+        let ilvl = first_field_str(inner, ["level", "severity", "lvl"])
+        if !ilvl.is_empty() { f.level = normalize_level(ilvl) }
+    }
+    if f.event.is_empty() {
+        f.event = first_field_str(inner, ["event", "reason", "logger", "op", "route", "eventName"])
+    }
+    if f.raw_path.is_empty() {
+        f.raw_path = first_field_str(inner, ["path"])
+    }
+    if f.error_type.is_empty() {
+        f.error_type = first_field_str(inner, ["error_type", "exception", "err_code", "code", "errorCode"])
+    }
+    if f.status_code.is_empty() {
+        f.status_code = first_field_str(inner, ["status_code", "status", "http_status"])
+    }
+    if f.trace_id.is_empty() {
+        f.trace_id = first_field_str(inner, ["trace_id", "traceId", "request_id", "requestID"])
+    }
+    if f.stack.is_empty() {
+        f.stack = first_field_str(inner, ["stack", "stacktrace", "stack_trace"])
+    }
+    if f.ts_ns is .None {
+        let its = first_field_str(inner, ["ts", "timestamp", "time", "eventTime"])
+        f.ts_ns = parse_ts_str(its)
+        f.ts_str = format_ts_opt(f.ts_ns, its)
+    }
+}
+
+priv fn parse_json_line(line: str, line_no: u64) -> Option<ParsedJsonEntry> {
     let trimmed = line.trim()
     if !trimmed.starts_with("{") {
         return .None
@@ -313,11 +458,9 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
         resource
     }
 
-    let ts_raw = first_from_two(c, sub, ["ts", "timestamp", "time", "@timestamp", "timeUnixNano", "__REALTIME_TIMESTAMP"])
+    let ts_raw = first_from_two(c, sub, ["ts", "timestamp", "time", "@timestamp", "timeUnixNano", "__REALTIME_TIMESTAMP", "eventTime"])
     let ts_ns = parse_ts_str(ts_raw)
-    let ts_str = format_ts_opt(ts_ns, ts_raw)
-
-    let service = first_from_two(c, sub, ["service", "service_name", "service.name", "app", "container", "_SYSTEMD_UNIT", "component", "job"])
+    let service = first_from_two(c, sub, ["service", "service_name", "service.name", "app", "container", "_SYSTEMD_UNIT", "component", "job", "eventSource"])
     if service.is_empty() {
         if resource is .Some(r) {
             service = first_field_str(r, ["service.name", "service", "app"])
@@ -328,86 +471,63 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<LogRecord> {
     }
 
     let level_raw = first_from_two(c, sub, ["level", "severity", "severityText", "lvl", "PRIORITY"])
-    let level = normalize_level(level_raw)
-
-    let event = first_from_two(c, sub, ["event", "reason", "logger", "op", "operation", "route", "path"])
-    let error_type = first_from_two(c, sub, ["error_type", "exception", "exception.type", "err_code", "code"])
-    let status_code = first_from_two(c, sub, ["status_code", "status", "http.status_code", "http_status"])
     let pod = first_from_two(c, sub, ["pod", "k8s.pod.name", "host", "hostname", "_HOSTNAME", "instance"])
-    let trace_id = first_from_two(c, sub, ["trace_id", "traceId", "traceID", "request_id", "req_id"])
-    let stack = first_from_two(c, sub, ["stack", "stacktrace", "stack_trace", "exception.stacktrace"])
-    let msg = first_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "error", "err"])
-
-    // Loki wraps JSON log payloads inside a string "line" field.
-    if msg.starts_with("{") {
-        let inner_bytes = std.bytes.of_str(msg)
-        let inner = std.json.Cursor.new(inner_bytes.view_of())
-        let inner_obj = try {
-            inner.kind()? == std.json.Kind.Object
-        } catch {
-            std.json.Bad { .. } => false
-        }
-        if inner_obj {
-            let imsg = first_field_str(inner, ["msg", "message", "error", "err", "body"])
-            if !imsg.is_empty() { msg = imsg }
-            if level_raw.is_empty() {
-                let ilvl = first_field_str(inner, ["level", "severity", "lvl"])
-                if !ilvl.is_empty() { level = normalize_level(ilvl) }
-            }
-            if event.is_empty() {
-                event = first_field_str(inner, ["event", "reason", "logger", "op", "route"])
-            }
-            if error_type.is_empty() {
-                error_type = first_field_str(inner, ["error_type", "exception", "err_code", "code"])
-            }
-            if status_code.is_empty() {
-                status_code = first_field_str(inner, ["status_code", "status", "http_status"])
-            }
-            if trace_id.is_empty() {
-                trace_id = first_field_str(inner, ["trace_id", "traceId", "request_id"])
-            }
-            if stack.is_empty() {
-                stack = first_field_str(inner, ["stack", "stacktrace", "stack_trace"])
-            }
-            if ts_ns is .None {
-                let its = first_field_str(inner, ["ts", "timestamp", "time"])
-                ts_ns = parse_ts_str(its)
-                ts_str = format_ts_opt(ts_ns, its)
-            }
-        }
+    let f = JsonFields {
+        ts_ns: ts_ns,
+        ts_str: format_ts_opt(ts_ns, ts_raw),
+        level_raw: level_raw.clone(),
+        level: normalize_level(level_raw),
+        event: first_from_two(c, sub, ["event", "reason", "logger", "op", "operation", "route", "eventName"]),
+        raw_path: first_from_two(c, sub, ["path"]),
+        error_type: first_from_two(c, sub, ["error_type", "exception", "exception.type", "err_code", "code", "errorCode"]),
+        status_code: first_from_two(c, sub, ["status_code", "status", "http.status_code", "http_status"]),
+        trace_id: first_from_two(c, sub, ["trace_id", "traceId", "traceID", "request_id", "req_id", "requestID"]),
+        stack: first_from_two(c, sub, ["stack", "stacktrace", "stack_trace", "exception.stacktrace"]),
+        raw_msg: first_raw_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "error", "err", "errorMessage"]),
     }
 
-    let top_frame = if !stack.is_empty() {
-        extract_top_frame(stack)
-    } else if msg.contains("\n") {
-        extract_top_frame(msg)
+    // Loki wraps JSON log payloads inside a string "line" field.
+    apply_inner_json_payload(mut f)
+
+    let eff_msg = synthesize_fallback_msg(FallbackMsgParts {
+        msg: f.raw_msg.clone(),
+        raw_path: f.raw_path,
+        event: f.event.clone(),
+        error_type: f.error_type.clone(),
+    })
+    let unrecognized = eff_msg.trim().is_empty() && f.event.is_empty() && f.error_type.is_empty()
+
+    let top_frame = if !f.stack.is_empty() {
+        extract_top_frame(f.stack)
+    } else if eff_msg.contains("\n") {
+        extract_top_frame(eff_msg)
     } else {
         ""
     }
 
-    let first_msg = match msg.find("\n") catch { std.NotFound { .. } => msg.len() } {
-        pos if pos < msg.len() => msg[0..pos].clone()
-        _ => msg
+    let summary_msg = summarize_multiline_msg(eff_msg)
+    if f.level_raw.is_empty() && f.level == "info" {
+        f.level = infer_level_from_msg(summary_msg, f.error_type)
     }
 
-    if level_raw.is_empty() && level == "info" {
-        level = infer_level_from_msg(first_msg, error_type)
-    }
-
-    .Some(LogRecord {
-        line_no: line_no,
-        ts_ns: ts_ns,
-        ts_str: ts_str,
-        service: service,
-        level: level,
-        event: event,
-        error_type: error_type,
-        status_code: status_code,
-        pod: pod,
-        trace_id: trace_id,
-        top_frame: top_frame,
-        message: first_msg.trim(),
-        raw_excerpt: truncate_str(trimmed, 240u64),
+    .Some(ParsedJsonEntry {
+        record: LogRecord {
+            line_no: line_no,
+            ts_ns: f.ts_ns,
+            ts_str: f.ts_str,
+            service: service,
+            level: f.level,
+            event: f.event,
+            error_type: f.error_type,
+            status_code: f.status_code,
+            pod: pod,
+            trace_id: f.trace_id,
+            top_frame: top_frame,
+            message: summary_msg,
+            raw_excerpt: truncate_str(trimmed, 240u64),
+        },
+        raw_msg: f.raw_msg,
+        unrecognized: unrecognized,
     })
 }
 
@@ -475,49 +595,120 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
     }
 }
 
+priv fn within_continuation_window(a: Option<i64>, b: Option<i64>) -> bool {
+    let .Some(ta) = a else { return true }
+    let .Some(tb) = b else { return true }
+    let diff = if ta >= tb { ta - tb } else { tb - ta }
+    diff <= 2_000_000_000i64
+}
+
+priv fn update_parent_frame(mut parent: LogRecord, line: str) {
+    let frame = extract_top_frame(line)
+    if frame.is_empty() { return }
+    if parent.top_frame.is_empty() || (is_runtime_frame(parent.top_frame) && !is_runtime_frame(frame)) {
+        parent.top_frame = frame
+    }
+}
+
+priv fn is_json_stack_continuation(raw: str) -> bool {
+    let t = raw.trim()
+    if t.starts_with("Traceback (most recent call last):") {
+        return false
+    }
+    is_continuation_line(raw)
+}
+
+priv fn fold_detail_into_parent(mut parent: LogRecord, body: str, is_cont: bool) -> bool {
+    if is_cont {
+        update_parent_frame(mut parent, body)
+        if body.starts_with("Caused by:") && !parent.message.contains("Caused by:") {
+            parent.message = "${parent.message} | $body"
+            if parent.level == "info" {
+                parent.level = infer_level_from_msg(parent.message, parent.error_type)
+            }
+        }
+        return true
+    }
+    if !is_dotnet_category_header(parent.message) {
+        return false
+    }
+    parent.message = "${parent.message} | $body"
+    if parent.level == "info" {
+        parent.level = infer_level_from_msg(parent.message, parent.error_type)
+    }
+    update_parent_frame(mut parent, body)
+    true
+}
+
+priv fn try_fold_json_continuation(mut records: Vec<LogRecord>, entry: ParsedJsonEntry) -> bool {
+    let is_cont = is_json_stack_continuation(entry.raw_msg)
+    let is_indented = entry.raw_msg.starts_with("  ") || entry.raw_msg.starts_with("\t")
+    if (!is_cont && !is_indented) || records.is_empty() { return false }
+
+    let limit = if records.len() > 16u64 { records.len() - 16u64 } else { 0u64 }
+    let idx = records.len()
+    while idx > limit {
+        idx -= 1u64
+        if records[idx].service != entry.record.service || records[idx].pod != entry.record.pod {
+            continue
+        }
+        if !within_continuation_window(records[idx].ts_ns, entry.record.ts_ns) {
+            return false
+        }
+        return fold_detail_into_parent(mut records[idx], entry.raw_msg.trim(), is_cont)
+    }
+    false
+}
+
+priv fn extend_ts_bounds(ts_ns: Option<i64>, mut min_ts: Option<i64>, mut max_ts: Option<i64>) {
+    let .Some(ns) = ts_ns else { return }
+    min_ts = match min_ts {
+        .None => .Some(ns)
+        .Some(cur) => .Some(if ns < cur { ns } else { cur })
+    }
+    max_ts = match max_ts {
+        .None => .Some(ns)
+        .Some(cur) => .Some(if ns > cur { ns } else { cur })
+    }
+}
+
 pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
     let records: Vec<LogRecord> = []
     let total_lines: u64 = 0u64
     let continuation_lines: u64 = 0u64
     let fallback_lines: u64 = 0u64
+    let unrecognized_json_lines: u64 = 0u64
     let min_ts: Option<i64> = .None
     let max_ts: Option<i64> = .None
 
-    let lines = content.lines()
-    for raw in lines {
+    for raw in content.lines() {
         total_lines += 1u64
         let trimmed = raw.trim()
-        if trimmed.is_empty() {
-            continue
-        }
+        if trimmed.is_empty() { continue }
         if !trimmed.starts_with("{") && !records.is_empty() && is_continuation_line(raw) {
             continuation_lines += 1u64
             let last_idx = records.len() - 1u64
-            let frame = extract_top_frame(trimmed)
-            if records[last_idx].top_frame.is_empty() && !frame.is_empty() {
-                records[last_idx].top_frame = frame
-            }
+            update_parent_frame(mut records[last_idx], trimmed)
             continue
         }
 
         let rec = match parse_json_line(raw, total_lines) {
-            .Some(r) => r
+            .Some(entry) => {
+                if try_fold_json_continuation(mut records, entry) {
+                    continuation_lines += 1u64
+                    continue
+                }
+                if entry.unrecognized {
+                    unrecognized_json_lines += 1u64
+                }
+                entry.record
+            }
             .None => {
                 fallback_lines += 1u64
                 parse_plain_line(raw, total_lines)
             }
         }
-
-        if rec.ts_ns is .Some(ns) {
-            min_ts = match min_ts {
-                .None => .Some(ns)
-                .Some(cur) => .Some(if ns < cur { ns } else { cur })
-            }
-            max_ts = match max_ts {
-                .None => .Some(ns)
-                .Some(cur) => .Some(if ns > cur { ns } else { cur })
-            }
-        }
+        extend_ts_bounds(rec.ts_ns, mut min_ts, mut max_ts)
         records.push(move rec)
     }
 
@@ -527,6 +718,7 @@ pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
         total_lines: total_lines,
         continuation_lines: continuation_lines,
         fallback_lines: fallback_lines,
+        unrecognized_json_lines: unrecognized_json_lines,
         min_ts_ns: min_ts,
         max_ts_ns: max_ts,
     }
