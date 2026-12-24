@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Blood 0.0.20
         run: |
@@ -29,11 +31,10 @@ jobs:
           clang --version
           blood --version
 
-      - name: Check, test, and lint
-        run: |
-          blood check --all-errors
-          blood test
-          blood --json lint | python3 -c "import json,sys; d=json.load(sys.stdin); print(json.dumps(d, indent=2)); sys.exit(0 if d['count'] == 0 else 1)"
+      - name: Check, test, lint, and audit
+        env:
+          BANDAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: tools/check.sh
 
       - name: Install Clang 19+ and lld for WebAssembly
         run: |
