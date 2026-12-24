@@ -30,4 +30,10 @@ Write docs and commit messages so a tired engineer understands them on the first
 
 ## Pre-push check
 
-Before pushing a feature or doc change, run a fresh review against `git diff main` to remove unnecessary comments, prune duplicate prose, and verify that `blood check --all-errors`, `blood test`, and `blood --json lint` with `count == 0` all pass.
+Turn on the pre-push hook once per clone.
+
+	git config core.hooksPath .githooks
+
+The hook and CI both run `tools/check.sh`. It needs `jq`. Along with the Blood checks, it runs [Bandage](https://github.com/anveld-dev/bandage) to find dead code, repeated code, and overly complex functions. Bandage fails only on problems your change adds. The first run downloads and builds Bandage.
+
+Before you push a feature or doc change, also run a fresh review against `git diff main` to remove unnecessary comments and prune duplicate prose.
