@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 56">
+  <title>Bloodtrail</title>
+  <mask id="trail">
+    <rect width="42" height="56" fill="white"/>
+    <path d="M8 54C-1 36 39 35 26 26C48 36 4 40 24 59Z" fill="black"/>
+    <circle cx="21" cy="23" r="3.35"/>
+    <circle cx="14" cy="27" r="1.85"/>
+    <circle cx="11" cy="33" r="1.15"/>
+  </mask>
+  <path mask="url(#trail)" fill="#fa2341" d="M19 3Q21 -1 23 3L38 26A19.7 19.7 0 1 1 4 26Z"/>
+</svg>

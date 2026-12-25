@@ -10,6 +10,9 @@ cd "$(dirname "$0")/.."
 unset $(git rev-parse --local-env-vars)
 export PATH="$HOME/.blood/bin:$PATH"
 
+echo "==> embedded HTML viewer"
+python3 tools/embed_viewer.py --check
+
 bandage_rev=2ebdeb69a04d80cc66ac1bede258b6f5dc120fa0
 bandage=${XDG_CACHE_HOME:-$HOME/.cache}/blood-tools/bandage-$bandage_rev
 

@@ -30,6 +30,8 @@ Write docs and commit messages so a tired engineer understands them on the first
 
 ## Pre-push check
 
+After editing the viewer in `docs`, run `python3 tools/embed_viewer.py` and include the updated `viewer_assets.blood` in your change.
+
 Turn on the pre-push hook once per clone.
 
 	git config core.hooksPath .githooks

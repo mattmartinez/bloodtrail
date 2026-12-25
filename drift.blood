@@ -1,0 +1,384 @@
+namespace bloodtrail
+
+pub struct ValueSeen {
+    pub text: str,
+    pub base: u64,
+    pub early: u64,
+    pub inc: u64,
+    pub ts_str: str,
+    pub line: u64,
+    pub hits: Vec<Hit>,
+}
+
+pub struct SlotStat {
+    pub name: str,
+    pub base_n: u64,
+    pub early_n: u64,
+    pub inc_n: u64,
+    pub at: Map<str, u64>,
+    pub vals: Vec<ValueSeen>,
+    pub too_many: bool,
+    pub early_nums: Vec<f64>,
+    pub early_seen: u64,
+    pub base_nums: Vec<f64>,
+    pub inc_nums: Vec<f64>,
+    pub inc_num_hits: Vec<Hit>,
+    pub base_seen: u64,
+    pub inc_seen: u64,
+}
+
+pub struct Shift {
+    pub text: str,
+    pub g: f64,
+    pub ts_str: str,
+    pub line: u64,
+    pub bad: bool,
+    pub hits: Vec<Hit>,
+    pub base_hits: f64,
+}
+
+const MAX_VALUES: u64 = 40u64
+const MAX_NUMS: u64 = 4096u64
+
+pub fn slot_new(name: str) -> SlotStat {
+    SlotStat {
+        name: name.clone(),
+        base_n: 0u64,
+        early_n: 0u64,
+        inc_n: 0u64,
+        at: Map.new(),
+        vals: [],
+        too_many: false,
+        early_nums: [],
+        early_seen: 0u64,
+        base_nums: [],
+        inc_nums: [],
+        inc_num_hits: [],
+        base_seen: 0u64,
+        inc_seen: 0u64,
+    }
+}
+
+priv fn strip_key(raw: str) -> str {
+    let p = raw.find("=") catch { std.NotFound { .. } => raw.len() }
+    if p > 0u64 && p + 1u64 < raw.len() { return raw[(p + 1u64)..raw.len()].clone() }
+    raw.clone()
+}
+
+priv fn parse_num(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+// Normalize durations to milliseconds and sizes to bytes so mixed units compare.
+pub fn parse_measure(raw: str) -> Option<f64> {
+    let s = std.text.ascii_lower_str(strip_key(raw))
+    if s.is_empty() || !std.text.is_ascii_digit(s.byte(0u64)) { return .None }
+    let suf: [str] = ["ms", "us", "µs", "ns", "s", "m", "h", "kib", "mib", "gib", "kb", "mb", "gb", "b"]
+    let mul: [f64] = [
+        1.0f64, 0.001f64, 0.001f64, 0.000001f64, 1000.0f64, 60000.0f64, 3600000.0f64,
+        1024.0f64, 1048576.0f64, 1073741824.0f64, 1000.0f64, 1000000.0f64, 1000000000.0f64, 1.0f64,
+    ]
+    for i in 0u64..suf.len() {
+        if s.ends_with(suf[i]) && s.len() > suf[i].len() {
+            if parse_num(s[0u64..(s.len() - suf[i].len())]) is .Some(v) {
+                return .Some(v * mul[i])
+            }
+        }
+    }
+    parse_num(s)
+}
+
+priv fn push_sampled(mut v: Vec<f64>, mut seen: u64, x: f64) {
+    seen += 1u64
+    if v.len() < MAX_NUMS {
+        v.push(x)
+        return
+    }
+    let slot = (seen * 2654435761u64) % seen
+    if slot < MAX_NUMS { v[slot] = x }
+}
+
+priv fn has_hms_triplet(raw: str) -> bool {
+    if raw.len() < 8u64 { return false }
+    for i in 0u64..(raw.len() - 7u64) {
+        if raw.byte(i + 2u64) == 58u8 && raw.byte(i + 5u64) == 58u8 &&
+            std.text.is_ascii_digit(raw.byte(i + 1u64)) &&
+            std.text.is_ascii_digit(raw.byte(i + 3u64)) &&
+            std.text.is_ascii_digit(raw.byte(i + 4u64)) &&
+            std.text.is_ascii_digit(raw.byte(i + 6u64)) &&
+            std.text.is_ascii_digit(raw.byte(i + 7u64)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_clock(raw: str) -> bool {
+    if has_hms_triplet(raw) { return true }
+    let hard: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_digit(b) { digits += 1u64; continue }
+        if b == 45u8 || b == 47u8 || b == 58u8 { hard += 1u64; continue }
+        if b == 46u8 || b == 84u8 || b == 90u8 || b == 43u8 || b == 44u8 { continue }
+        return false
+    }
+    digits >= 4u64 && hard >= 2u64
+}
+
+priv fn category_name(raw: str) -> str {
+    let end = if raw.len() > 64u64 { raw.floor_char_boundary(64u64) } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        let b = raw.byte(i)
+        if std.text.is_ascii_digit(b) {
+            let e = i
+            while e < end && std.text.is_ascii_digit(raw.byte(e)) { e += 1u64 }
+            if e - i >= 4u64 { out.push_str("#") } else { out.push_str(raw[i..e]) }
+            i = e
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn record_measure(mut st: SlotStat, x: f64, phase: u64, rec: LogRecord) {
+    if phase == 2u64 {
+        if st.inc_nums.len() < MAX_NUMS && rec.ts_ns is .Some(t) {
+            st.inc_num_hits.push(Hit { ts: t, line: rec.line_no, value: x })
+        }
+        push_sampled(mut st.inc_nums, mut st.inc_seen, x)
+        return
+    }
+    push_sampled(mut st.base_nums, mut st.base_seen, x)
+    if phase == 0u64 {
+        push_sampled(mut st.early_nums, mut st.early_seen, x)
+    }
+}
+
+priv fn record_category(mut st: SlotStat, raw: str, phase: u64, rec: LogRecord) {
+    if st.too_many { return }
+    let is_inc = phase == 2u64
+    let key = category_name(raw)
+    if st.at.get_cloned(key) is .Some(i) {
+        if is_inc {
+            if st.vals[i].inc == 0u64 {
+                st.vals[i].ts_str = rec.ts_str.clone()
+                st.vals[i].line = rec.line_no
+            }
+            st.vals[i].inc += 1u64
+            if rec.ts_ns is .Some(t) {
+                st.vals[i].hits.push(Hit { ts: t, line: rec.line_no, value: 0.0f64 })
+            }
+        } else {
+            st.vals[i].base += 1u64
+            if phase == 0u64 { st.vals[i].early += 1u64 }
+        }
+        return
+    }
+    if st.vals.len() >= MAX_VALUES {
+        st.too_many = true
+        return
+    }
+    st.at.insert(key.clone(), st.vals.len())
+    st.vals.push(ValueSeen {
+        text: key,
+        base: if is_inc { 0u64 } else { 1u64 },
+        early: if phase == 0u64 { 1u64 } else { 0u64 },
+        inc: if is_inc { 1u64 } else { 0u64 },
+        ts_str: if is_inc { rec.ts_str.clone() } else { "" },
+        line: if is_inc { rec.line_no } else { 0u64 },
+        hits: [],
+    })
+    if is_inc && rec.ts_ns is .Some(t) {
+        let last = st.vals.len() - 1u64
+        st.vals[last].hits.push(Hit { ts: t, line: rec.line_no, value: 0.0f64 })
+    }
+}
+
+// Phase 0 is the first baseline half, 1 is the second baseline half, and 2 is the incident.
+pub fn slot_add(mut st: SlotStat, raw: str, phase: u64, rec: LogRecord) {
+    if is_clock(raw) { return }
+    if phase == 2u64 { st.inc_n += 1u64 } else { st.base_n += 1u64 }
+    if phase == 0u64 { st.early_n += 1u64 }
+    if parse_measure(raw) is .Some(x) {
+        record_measure(mut st, x, phase, rec)
+    }
+    record_category(mut st, raw, phase, rec)
+}
+
+priv fn g2(k1: u64, n1: u64, k2: u64, n2: u64) -> f64 {
+    let a = k1.to_f64()
+    let b = (n1 - k1).to_f64()
+    let c = k2.to_f64()
+    let d = (n2 - k2).to_f64()
+    let t = a + b + c + d
+    if t <= 0.0f64 { return 0.0f64 }
+    let r1 = n1.to_f64()
+    let r2 = n2.to_f64()
+    let up = a + c
+    let dn = b + d
+    2.0f64 * (g_term(a, r1 * up / t) + g_term(b, r1 * dn / t) + g_term(c, r2 * up / t) + g_term(d, r2 * dn / t))
+}
+
+priv fn pct(k: u64, n: u64) -> str {
+    if n == 0u64 { return "0%" }
+    let p = (k.to_f64() * 1000.0f64 / n.to_f64() + 0.5f64).to_u64()
+    if p % 10u64 == 0u64 || p >= 100u64 { return "${(p + 5u64) / 10u64}%" }
+    "${p / 10u64}.${p % 10u64}%"
+}
+
+priv fn looks_bad(v: str) -> bool {
+    let low = std.text.ascii_lower_str(strip_key(v))
+    if low.len() == 3u64 && low.byte(0u64) == 53u8 &&
+        std.text.is_ascii_digit(low.byte(1u64)) && std.text.is_ascii_digit(low.byte(2u64)) {
+        return true
+    }
+    for w in ["fail", "error", "refus", "declin", "denied", "timeout", "timed", "unhealthy", "unavailable", "down", "reject", "abort", "crash", "expired", "invalid"] {
+        if low.contains(w) { return true }
+    }
+    false
+}
+
+priv fn quantile(sorted: [f64], q: f64) -> f64 {
+    if sorted.is_empty() { return 0.0f64 }
+    let i = (q * (sorted.len() - 1u64).to_f64() + 0.5f64).to_u64()
+    sorted[if i >= sorted.len() { sorted.len() - 1u64 } else { i }]
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn r1(v: f64) -> str {
+    if v >= 100.0f64 { return "${(v + 0.5f64).to_u64()}" }
+    let t = (v * 10.0f64 + 0.5f64).to_u64()
+    "${t / 10u64}.${t % 10u64}"
+}
+
+priv fn healthy_move(st: SlotStat, v: ValueSeen) -> f64 {
+    let late_n = st.base_n - st.early_n
+    if st.early_n < 5u64 || late_n < 5u64 { return 0.0f64 }
+    let a = v.early.to_f64() / st.early_n.to_f64()
+    let b = (v.base - v.early).to_f64() / late_n.to_f64()
+    if g2(v.early, st.early_n, v.base - v.early, late_n) < 8.0f64 { return 0.0f64 }
+    if a > b { a - b } else { b - a }
+}
+
+priv fn category_shift(st: SlotStat, words: [str]) -> Option<Shift> {
+    if st.too_many { return .None }
+    if st.vals.len() < 2u64 && st.base_n > 0u64 && st.inc_n > 0u64 &&
+        !st.vals.is_empty() && st.vals[0u64].base > 0u64 && st.vals[0u64].inc > 0u64 {
+        return .None
+    }
+    let up: Option<u64> = .None
+    let up_g: f64 = 0.0f64
+    let dn: Option<u64> = .None
+    let dn_g: f64 = 0.0f64
+    for i in 0u64..st.vals.len() {
+        let v = st.vals[i]
+        let pb = v.base.to_f64() / st.base_n.to_f64()
+        let pi = v.inc.to_f64() / st.inc_n.to_f64()
+        let g = g2(v.base, st.base_n, v.inc, st.inc_n)
+        let usual = healthy_move(st, v)
+        if usual >= 0.3f64 { return .None }
+        if v.text == "#" { continue }
+        if pi - pb >= 0.05f64 && pi - pb >= 3.0f64 * usual && g > up_g { up = .Some(i); up_g = g }
+        if pb - pi >= 0.05f64 && g > dn_g { dn = .Some(i); dn_g = g }
+    }
+    let .Some(ui) = up else { return .None }
+    if up_g < 25.0f64 { return .None }
+    let u = st.vals[ui]
+    let txt = "${st.name}: \"${u.text}\" ${pct(u.base, st.base_n)} ${words[0u64]} -> ${pct(u.inc, st.inc_n)} ${words[1u64]}"
+    if dn is .Some(di) {
+        let d = st.vals[di]
+        txt = "$txt, \"${d.text}\" ${pct(d.base, st.base_n)} -> ${pct(d.inc, st.inc_n)}"
+    }
+    .Some(Shift {
+        text: txt,
+        g: up_g,
+        ts_str: u.ts_str.clone(),
+        line: u.line,
+        bad: looks_bad(u.text),
+        hits: u.hits.clone(),
+        base_hits: u.base.to_f64(),
+    })
+}
+
+priv fn baseline_drifts_numerically(st: SlotStat, sorted_base: [f64]) -> bool {
+    if st.early_nums.len() < 10u64 || st.base_nums.len() < st.early_nums.len() + 10u64 {
+        return false
+    }
+    let e = st.early_nums.clone()
+    e.sort_by({ x, y => cmp_f64(x, y) })
+    let e95 = quantile(e.view_of(), 0.95f64)
+    let e05 = quantile(e.view_of(), 0.05f64)
+    let outside: u64 = 0u64
+    for x in sorted_base {
+        if x > e95 || x < e05 { outside += 1u64 }
+    }
+    outside * 100u64 > sorted_base.len() * 30u64
+}
+
+priv fn number_shift(st: SlotStat) -> Option<Shift> {
+    if st.base_nums.len() < 20u64 || st.inc_nums.len() < 20u64 || (st.vals.len() <= 12u64 && !st.too_many) {
+        return .None
+    }
+    if st.base_seen * 10u64 < st.base_n * 9u64 || st.inc_seen * 10u64 < st.inc_n * 9u64 {
+        return .None
+    }
+    let b = st.base_nums.clone()
+    let i = st.inc_nums.clone()
+    b.sort_by({ x, y => cmp_f64(x, y) })
+    i.sort_by({ x, y => cmp_f64(x, y) })
+    if baseline_drifts_numerically(st, b.view_of()) { return .None }
+    let b99 = quantile(b.view_of(), 0.99f64)
+    let above: u64 = 0u64
+    for x in i { if x > b99 { above += 1u64 } }
+    let b50 = quantile(b.view_of(), 0.5f64)
+    let i50 = quantile(i.view_of(), 0.5f64)
+    let b95 = quantile(b.view_of(), 0.95f64)
+    let i95 = quantile(i.view_of(), 0.95f64)
+    if above * 5u64 < i.len() || i95 < b95 * 2.0f64 { return .None }
+    let g = g2(b.len() / 100u64, b.len(), above, i.len())
+    if g < 25.0f64 { return .None }
+    let high: Vec<Hit> = []
+    for h in st.inc_num_hits { if h.value > b99 { high.push(h) } }
+    .Some(Shift {
+        text: "${st.name}: median ${r1(b50)} -> ${r1(i50)}, p95 ${r1(b95)} -> ${r1(i95)}",
+        g: g,
+        ts_str: "",
+        line: 0u64,
+        bad: false,
+        hits: high,
+        base_hits: b.len().to_f64() * 0.01f64,
+    })
+}
+
+priv fn mostly_numbers(st: SlotStat) -> bool {
+    st.base_seen * 10u64 >= st.base_n * 9u64 &&
+        st.inc_seen * 10u64 >= st.inc_n * 9u64 &&
+        (st.too_many || st.vals.len() > 12u64)
+}
+
+pub fn best_shift(stats: [SlotStat], words: [str]) -> Option<Shift> {
+    let best: Option<Shift> = .None
+    for st in stats {
+        if st.base_n < 20u64 || st.inc_n < 20u64 { continue }
+        let one = if mostly_numbers(st) { number_shift(st) } else { category_shift(st, words) }
+        if one is .Some(sh) {
+            let better = match best {
+                .None => true
+                .Some(cur) => (sh.bad && !cur.bad) || (sh.bad == cur.bad && sh.g > cur.g)
+            }
+            if better { best = .Some(sh) }
+        }
+    }
+    best
+}

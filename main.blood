@@ -6,25 +6,28 @@ priv fn usage_text() -> str {
 
     Usage:
       bloodtrail --baseline <FILE> [--baseline <FILE>...] --incident <FILE> [options]
+      bloodtrail show --receipts <FILE> [ID | --format html]
       bloodtrail check --receipts <FILE> --claims <FILE> [--compact]
 
     Diff options:
-      --baseline, -b <FILE>      Baseline NDJSON/log file (repeatable for multi-baseline)
-      --incident, -i <FILE>      Incident NDJSON/log file
-      --top <N>                  Max receipt groups to emit (default: 40)
-      --min-new <N>              Min incident hits for 'new' bucket (default: 1)
-      --min-surge <N>            Min incident hits for 'surged' bucket (default: 3)
-      --surge-ratio <F>          Min incident/baseline rate ratio for 'surged' (default: 3.0)
-      --min-quiet <N>            Min baseline hits for 'quiet' bucket (default: 5)
-      --baseline-secs <F>        Override baseline window duration in seconds
-      --incident-secs <F>        Override incident window duration in seconds
-      --partial-window           Mark report as partial_window and exit nonzero
-      --include-stable           Include stable (non-anomalous) groups in output
-      --format <json|text|story> Output format (default: json)
-      --color <auto|always|never> ANSI color for story and text (default: auto)
-      --timeline                 Sort output groups chronologically by event time
-      --compact                  Emit single-line JSON instead of pretty-printed JSON
-      -h, --help                 Show this help
+      --baseline, -b <FILE>            Baseline NDJSON/log file (repeatable for multi-baseline)
+      --incident, -i <FILE>            Incident NDJSON/log file
+      --top <N>                        Max receipt groups to emit (default: 40)
+      --min-new <N>                    Min incident hits for 'new' bucket (default: 1)
+      --min-surge <N>                  Min incident hits for 'surged' bucket (default: 3)
+      --surge-ratio <F>                Min incident/baseline rate ratio for 'surged' (default: 3.0)
+      --min-quiet <N>                  Min baseline hits for 'quiet' bucket (default: 5)
+      --baseline-secs <F>              Override baseline window duration in seconds
+      --incident-secs <F>              Override incident window duration in seconds
+      --partial-window                 Mark report as partial_window and exit nonzero
+      --include-stable                 Include stable (non-anomalous) groups in output
+      --format, -f <FORMAT>            json (default), text, story, digest, or html
+                                       Redirect html to a file for an offline report
+      --receipts-out, -o <FILE>        Also write compact JSON receipts to FILE
+      --color <auto|always|never>      ANSI color for story and text (default: auto)
+      --timeline                       Sort output groups chronologically by event time
+      --compact                        Emit single-line JSON instead of pretty-printed JSON
+      -h, --help                       Show this help
     """
 }
 
@@ -62,7 +65,86 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     if args[0u64] == "check" {
         return run_check_cmd(args)
     }
+    if args[0u64] == "show" {
+        return run_show_cmd(args)
+    }
     run_diff_cmd(args)
+}
+
+priv struct ShowCliArgs {
+    pub receipts_path: str = "",
+    pub target_id: str = "",
+    pub compact: bool = false,
+    pub html: bool = false,
+    pub show_help: bool = false,
+}
+
+priv fn parse_show_args(args: [str]) -> Option<ShowCliArgs> needs { std.sys.Stdio } {
+    let out = ShowCliArgs {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            out.show_help = true
+            return .Some(out)
+        }
+        if a == "--receipts" || a == "-r" {
+            let .Some(v) = require_flag_value(args, i, a) else { return .None }
+            out.receipts_path = v
+            i += 2u64
+            continue
+        }
+        if a == "--format" || a == "-f" {
+            let .Some(v) = require_flag_value(args, i, a) else { return .None }
+            if v != "html" { write_err("invalid --format '$v' for show (expected html)"); return .None }
+            out.html = true
+            i += 2u64
+            continue
+        }
+        if a == "--compact" { out.compact = true; i += 1u64; continue }
+        if a.starts_with("-") { write_err("unknown flag '$a' for show"); return .None }
+        if !out.target_id.is_empty() { write_err("unexpected argument '$a' for show"); return .None }
+        out.target_id = a.clone()
+        i += 1u64
+    }
+    if out.receipts_path.is_empty() {
+        write_err("show requires --receipts <FILE>")
+        return .None
+    }
+    if out.html && !out.target_id.is_empty() {
+        write_err("show --format html requires the full report. Omit the receipt ID.")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn run_show_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(cli) = parse_show_args(args) else { return 2u8 }
+    if cli.show_help {
+        let ok = try { std.sys.Stdio.write_out(usage_text())?; true } catch { std.sys.IoError { .. } => false }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    let r_txt = try { std.sys.Fs.read_text(cli.receipts_path)? } catch {
+        std.sys.IoError { .. } => { write_err("failed to read ${cli.receipts_path}"); return 1u8 }
+        std.Malformed { .. } => { write_err("invalid UTF-8 in ${cli.receipts_path}"); return 1u8 }
+    }
+    let report: DiffReport = try { std.json.decode<DiffReport>(r_txt)? } catch {
+        std.json.Bad { .. } => { write_err("invalid receipts JSON in ${cli.receipts_path}"); return 1u8 }
+    }
+    if cli.target_id.is_empty() {
+        let out = if cli.html { render_html_report(r_txt) } else { render_digest_report(report, cli.receipts_path) }
+        let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
+        return if report.summary.status == DiffStatus.ok { 0u8 } else { 3u8 }
+    }
+    for g in report.groups {
+        if g.id == cli.target_id {
+            let out = encode_out(g, cli.compact)
+            let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 1u8 }
+            return 0u8
+        }
+    }
+    write_err("receipt ID '${cli.target_id}' not found in ${cli.receipts_path}")
+    1u8
 }
 
 priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -129,6 +211,7 @@ priv fn run_check_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 priv struct DiffCliArgs {
     pub base_paths: Vec<str> = [],
     pub inc_path: str = "",
+    pub receipts_out: str = "",
     pub cfg: DiffConfig = DiffConfig {},
     pub compact: bool = false,
     pub format: str = "json",
@@ -248,11 +331,16 @@ priv fn try_parse_output_flag(args: [str], i: u64, mut cli: DiffCliArgs) -> Flag
     }
     if a == "--format" || a == "-f" {
         let .Some(fv) = require_flag_value(args, i, a) else { return FlagStep.Err }
-        if fv != "json" && fv != "text" && fv != "story" {
-            write_err("invalid --format '$fv' (expected json, text, or story)")
+        if fv != "json" && fv != "text" && fv != "story" && fv != "digest" && fv != "html" {
+            write_err("invalid --format '$fv' (expected json, text, story, digest, or html)")
             return FlagStep.Err
         }
         cli.format = fv
+        return FlagStep.Advance(2u64)
+    }
+    if a == "--receipts-out" || a == "-o" {
+        let .Some(v) = require_flag_value(args, i, a) else { return FlagStep.Err }
+        cli.receipts_out = v
         return FlagStep.Advance(2u64)
     }
     if a == "--color" {
@@ -297,10 +385,10 @@ priv fn parse_diff_args(args: [str]) -> Option<DiffCliArgs> needs { std.sys.Stdi
 }
 
 priv fn load_log_file(role: str, path: str) -> Option<ParsedLogFile> needs { std.sys.Fs, std.sys.Stdio } {
-    let txt = try { std.sys.Fs.read_text(path)? } catch {
+    let raw = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { .. } => { write_err("failed to read $role $path"); return .None }
-        std.Malformed { .. } => { write_err("invalid UTF-8 in $role $path"); return .None }
     }
+    let txt = decode_utf8_lossy(raw.view_of())
     .Some(parse_ndjson_content(path, txt))
 }
 
@@ -316,9 +404,26 @@ priv fn run_diff_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
 
     let timeline_order = cli.cfg.timeline_order
     let report = run_diff(baselines, inc_parsed, cli.cfg)
+    let receipts_json = if cli.format == "html" || !cli.receipts_out.is_empty() { encode_out(report, true) } else { "" }
+    if !cli.receipts_out.is_empty() {
+        let write_ok = try {
+            std.sys.write_text(cli.receipts_out, receipts_json)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !write_ok {
+            write_err("failed to write receipts ${cli.receipts_out}")
+            return 1u8
+        }
+    }
     let use_color = resolve_color(cli.color_mode)
     let out = if cli.format == "story" {
         render_story_report(report, use_color)
+    } else if cli.format == "digest" {
+        render_digest_report(report, cli.receipts_out)
+    } else if cli.format == "html" {
+        render_html_report(receipts_json)
     } else if cli.format == "text" {
         render_text_report(report, TextRenderOptions { timeline_order, color: use_color })
     } else {

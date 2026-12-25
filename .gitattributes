@@ -1,3 +1,4 @@
 *.blood text eol=lf
 *.py text eol=lf
 *.md text eol=lf
+viewer_assets.blood linguist-generated=true

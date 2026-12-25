@@ -114,6 +114,13 @@ priv fn has_digit(s: str) -> bool {
     false
 }
 
+priv fn is_date_token(s: str) -> bool {
+    if s.len() != 10u64 { return false }
+    let sep = s.byte(4u64)
+    if (sep != 45u8 && sep != 47u8) || s.byte(7u64) != sep { return false }
+    is_all_digits(s[0u64..4u64]) && is_all_digits(s[5u64..7u64]) && is_all_digits(s[8u64..10u64])
+}
+
 priv fn is_rfc3339_like(s: str) -> bool {
     s.len() >= 19u64 && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 &&
         (s.byte(10u64) == 84u8 || s.byte(10u64) == 116u8) &&
@@ -191,6 +198,81 @@ priv fn mask_pod_suffix(s: str) -> Option<str> {
     .None
 }
 
+priv fn hex_run_end(s: str, from: u64) -> u64 {
+    let j = from
+    while j < s.len() && std.text.is_ascii_hexdigit(s.byte(j)) { j += 1u64 }
+    j
+}
+
+priv fn digit_run_end(s: str, from: u64) -> u64 {
+    let j = from
+    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1u64 }
+    j
+}
+
+priv fn count_digits(s: str, a: u64, b: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in a..b {
+        if std.text.is_ascii_digit(s.byte(i)) { n += 1u64 }
+    }
+    n
+}
+
+priv fn mask_embedded(s: str) -> str {
+    if !has_digit(s) || s.contains("<") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_hexdigit(b) {
+            let he = hex_run_end(s, i)
+            let digits = count_digits(s, i, he)
+            if he - i >= 8u64 && digits >= 3u64 && digits < he - i {
+                out.push_str("<HEX>")
+                i = he
+                continue
+            }
+        }
+        if std.text.is_ascii_digit(b) {
+            let de = digit_run_end(s, i)
+            let at_delim = i == 0u64 || !std.text.is_ascii_alnum(s.byte(i - 1u64))
+            if at_delim || de - i >= 3u64 {
+                out.push_str("<N>")
+            } else {
+                out.push_str(s[i..de])
+            }
+            i = de
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_upper_alnum(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || std.text.is_ascii_digit(b)) { return false }
+    }
+    true
+}
+
+priv fn mask_hex_or_id(s: str) -> Option<str> {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let rest = s[2u64..s.len()]
+        if !rest.is_empty() && is_all_hex(rest) { return .Some("<HEX>") }
+    }
+    if s.starts_with("sha256:") && s.len() > 11u64 { return .Some("sha256:<HEX>") }
+    if s.len() >= 8u64 && is_all_hex(s) && has_digit(s) { return .Some("<HEX>") }
+    if s.len() >= 8u64 && has_digit(s) && is_upper_alnum(s) { return .Some("<ID>") }
+    if mask_pod_suffix(s) is .Some(masked) { return .Some(masked) }
+    for p in ["req_", "trace_", "tx_", "ord_", "usr_", "sess_", "job_", "span_"] {
+        if s.starts_with(p) && s.len() > p.len() + 2u64 { return .Some("$p<ID>") }
+    }
+    .None
+}
+
 priv fn mask_atom(raw: str) -> str {
     let s = raw.trim()
     if s.is_empty() { return "" }
@@ -198,12 +280,12 @@ priv fn mask_atom(raw: str) -> str {
     let eq_pos = s.find("=") catch { std.NotFound { .. } => s.len() }
     if eq_pos > 0u64 && eq_pos + 1u64 < s.len() {
         let k = s[0..eq_pos]
-        let v = s[(eq_pos + 1u64)..s.len()]
-        let mv = mask_atom(v)
+        let mv = mask_atom(s[(eq_pos + 1u64)..s.len()])
         return "$k=$mv"
     }
 
     if is_rfc3339_like(s) || is_time_of_day(s) { return "<TS>" }
+    if is_date_token(s) { return "<DATE>" }
     if is_pid_role_token(s) { return "<PID>" }
     if is_uuid_token(s) { return "<UUID>" }
     if is_ipv4_token(s) { return "<IP>" }
@@ -211,40 +293,8 @@ priv fn mask_atom(raw: str) -> str {
     if is_size_token(s) { return "<SIZE>" }
     if is_number_token(s) { return "<NUM>" }
     if s.starts_with("/") && s.len() > 1u64 { return normalize_path_like(s) }
-
-    if s.starts_with("0x") || s.starts_with("0X") {
-        let rest = s[2u64..s.len()]
-        if !rest.is_empty() && is_all_hex(rest) {
-            return "<HEX>"
-        }
-    }
-    if s.starts_with("sha256:") && s.len() > 11u64 {
-        return "sha256:<HEX>"
-    }
-    if s.len() >= 8u64 && is_all_hex(s) && has_digit(s) {
-        return "<HEX>"
-    }
-    if s.len() >= 8u64 && has_digit(s) {
-        let upper_alnum = for i in 0u64..s.len() {
-            let b = s.byte(i)
-            let ok = (b >= 65u8 && b <= 90u8) || std.text.is_ascii_digit(b)
-            if !ok { break false }
-        } else {
-            true
-        }
-        if upper_alnum { return "<ID>" }
-    }
-    if mask_pod_suffix(s) is .Some(masked) {
-        return masked
-    }
-
-    let id_prefixes = ["req_", "trace_", "tx_", "ord_", "usr_", "sess_", "job_", "span_"]
-    for p in id_prefixes {
-        if s.starts_with(p) && s.len() > p.len() + 2u64 {
-            return "$p<ID>"
-        }
-    }
-    s
+    if mask_hex_or_id(s) is .Some(masked) { return masked }
+    mask_embedded(s)
 }
 
 priv fn push_collapsed_token(mut out: Vec<str>, move tok: str) {
@@ -255,47 +305,74 @@ priv fn push_collapsed_token(mut out: Vec<str>, move tok: str) {
     out.push(move tok)
 }
 
-pub fn tokenize_and_mask(msg: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
-    for i in 0u64..msg.len() {
-        let b = msg.byte(i)
-        let is_sep = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
-            b == 44u8 || b == 59u8 || b == 40u8 || b == 41u8 ||
-            b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 ||
-            b == 34u8 || b == 39u8
-        if is_sep {
-            if !cur.is_empty() {
-                let tok_opt: Option<str> = try { .Some(cur.to_str()?) } catch { std.Malformed { .. } => .None }
-                cur.clear()
-                if tok_opt is .Some(tok) {
-                    let m = mask_atom(tok)
-                    push_collapsed_token(mut out, move m)
-                }
+const MAX_TEMPLATE_TOKENS: u64 = 40u64
+
+pub struct Slots {
+    pub masked: Vec<str>,
+    pub raw: Vec<str>,
+}
+
+priv fn is_token_sep(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 ||
+        b == 44u8 || b == 59u8 || b == 40u8 || b == 41u8 ||
+        b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 ||
+        b == 34u8 || b == 39u8
+}
+
+pub fn tokenize_slots(msg: str) -> Slots {
+    let masked: Vec<str> = []
+    let raw: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..(msg.len() + 1u64) {
+        let sep = i == msg.len() || is_token_sep(msg.byte(i))
+        if !sep { continue }
+        if i > start {
+            if masked.len() >= MAX_TEMPLATE_TOKENS {
+                masked.push("...")
+                raw.push("...")
+                return Slots { masked: masked, raw: raw }
             }
-        } else {
-            cur.push_byte(b)
+            let tok = msg[start..i]
+            let before = masked.len()
+            push_collapsed_token(mut masked, mask_atom(tok))
+            if masked.len() > before { raw.push(tok.clone()) }
+        }
+        start = i + 1u64
+    }
+    Slots { masked: masked, raw: raw }
+}
+
+pub fn tokenize_and_mask(msg: str) -> Vec<str> {
+    tokenize_slots(msg).masked
+}
+
+priv fn frame_without_line(f: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(f.len())
+    let i: u64 = 0u64
+    while i < f.len() {
+        let b = f.byte(i)
+        out.push_byte(b)
+        i += 1u64
+        if b == 58u8 {
+            if f[i..f.len()].starts_with("line ") {
+                out.push_str("line ")
+                i += 5u64
+            }
+            while i < f.len() && std.text.is_ascii_digit(f.byte(i)) { i += 1u64 }
         }
     }
-    if !cur.is_empty() {
-        let tok_opt: Option<str> = try { .Some(cur.to_str()?) } catch { std.Malformed { .. } => .None }
-        if tok_opt is .Some(tok) {
-            let m = mask_atom(tok)
-            push_collapsed_token(mut out, move m)
-        }
-    }
-    out
+    try { out.to_str()? } catch { std.Malformed { .. } => f.clone() }
 }
 
 pub fn build_struct_key(rec: LogRecord) -> str {
     let norm_evt = normalize_path_like(rec.event)
-    "${rec.service}|${rec.level}|$norm_evt|${rec.error_type}|${rec.status_code}|${rec.top_frame}"
+    "${rec.service}|${rec.level}|$norm_evt|${rec.error_type}|${rec.status_code}|${frame_without_line(rec.top_frame)}"
 }
 
 priv fn is_wildcard(tok: str) -> bool {
     tok == "<*>" || tok == "<NUM>" || tok == "<UUID>" || tok == "<IP>" ||
-        tok == "<HEX>" || tok == "<TS>" || tok == "<DUR>" || tok == "<SIZE>" ||
-        tok == "<PID>" || tok == "<ID>"
+        tok == "<HEX>" || tok == "<TS>" || tok == "<DATE>" || tok == "<DUR>" ||
+        tok == "<SIZE>" || tok == "<PID>" || tok == "<ID>"
 }
 
 priv fn bucket_anchor_token(tok: str) -> str {
@@ -365,6 +442,21 @@ priv fn merge_path_token(a: str, b: str) -> str {
     std.text.join(out, "/")
 }
 
+pub fn pair_key(t: str) -> str {
+    let p = t.find("=") catch { std.NotFound { .. } => { return "" } }
+    if p == 0u64 || p > 40u64 { return "" }
+    for i in 0u64..p {
+        let b = t.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 95u8 || b == 46u8 || b == 45u8 || b == 64u8) { return "" }
+    }
+    t[0u64..p].clone()
+}
+
+priv fn same_pair(a: str, b: str) -> bool {
+    let k = pair_key(a)
+    !k.is_empty() && k == pair_key(b)
+}
+
 priv fn similarity_ok(a: [str], b: [str]) -> bool {
     if a.len() != b.len() { return false }
     if a.is_empty() { return true }
@@ -373,7 +465,7 @@ priv fn similarity_ok(a: [str], b: [str]) -> bool {
     for i in 0u64..a.len() {
         let ta = a[i]
         let tb = b[i]
-        if ta == tb || ta == "<*>" || tb == "<*>" || path_segments_compatible(ta, tb) {
+        if ta == tb || ta == "<*>" || tb == "<*>" || path_segments_compatible(ta, tb) || same_pair(ta, tb) {
             matches += 1u64
         }
         if !is_wildcard(ta) || !is_wildcard(tb) {
@@ -392,7 +484,7 @@ priv fn match_score(template_toks: [str], msg_toks: [str]) -> u64 {
         let mt = msg_toks[i]
         if tt == mt {
             score += 2u64
-        } else if tt == "<*>" || path_token_matches(tt, mt) {
+        } else if tt == "<*>" || path_token_matches(tt, mt) || (tt.ends_with("=<*>") && same_pair(tt, mt)) {
             score += 1u64
         } else {
             return 0u64
@@ -408,6 +500,8 @@ priv fn merge_tokens(a: [str], b: [str]) -> Vec<str> {
             out.push(a[i].clone())
         } else if path_segments_compatible(a[i], b[i]) {
             out.push(merge_path_token(a[i], b[i]))
+        } else if same_pair(a[i], b[i]) {
+            out.push("${pair_key(a[i])}=<*>")
         } else {
             out.push("<*>")
         }
@@ -542,16 +636,15 @@ priv fn scan_matching_cluster(m: JointMiner, sk: str, toks: [str]) -> u64 {
     m.clusters.len()
 }
 
-pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
+pub fn miner_assign_tokens(m: JointMiner, rec: LogRecord, toks: [str]) -> u64 {
     let sk = build_struct_key(rec)
-    let toks = tokenize_and_mask(rec.message)
-    let bk = bucket_key(sk, toks.view_of())
+    let bk = bucket_key(sk, toks)
 
     if m.buckets.get_cloned(bk) is .Some(ids) {
         let best_cid: Option<u64> = .None
         let best_score: u64 = 0u64
         for cid in ids {
-            let sc = match_score(m.clusters[cid].tokens.view_of(), toks.view_of())
+            let sc = match_score(m.clusters[cid].tokens.view_of(), toks)
             if sc > best_score {
                 best_score = sc
                 best_cid = .Some(cid)
@@ -561,10 +654,10 @@ pub fn miner_assign(m: JointMiner, rec: LogRecord) -> u64 {
             return cid
         }
         for cid in ids {
-            if similarity_ok(m.clusters[cid].tokens.view_of(), toks.view_of()) {
+            if similarity_ok(m.clusters[cid].tokens.view_of(), toks) {
                 return cid
             }
         }
     }
-    scan_matching_cluster(m, sk, toks.view_of())
+    scan_matching_cluster(m, sk, toks)
 }

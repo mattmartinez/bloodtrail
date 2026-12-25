@@ -1,0 +1,672 @@
+namespace bloodtrail
+
+pub struct Header {
+    pub ts_ns: Option<i64>,
+    pub level: str,
+    pub service: str,
+    pub pod: str,
+    pub status: str,
+    pub frame: str,
+    pub msg: str,
+    pub extras: Vec<FieldValue>,
+    pub matched: bool,
+}
+
+@derive(Copy)
+priv struct ClockAt {
+    pub ns: i64,
+    pub end: u64,
+    pub syslog: bool,
+}
+
+// klog and RFC 3164 lines omit the year.
+const ASSUMED_YEAR: i64 = 2026i64
+
+priv fn is_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_dig(s: str, i: u64) -> bool {
+    i < s.len() && std.text.is_ascii_digit(s.byte(i))
+}
+
+priv fn at_is(s: str, i: u64, b: u8) -> bool {
+    i < s.len() && s.byte(i) == b
+}
+
+priv fn num_at(s: str, i: u64, n: u64) -> i64 {
+    let v: i64 = 0i64
+    for k in i..(i + n) {
+        if !is_dig(s, k) { return -1i64 }
+        v = v * 10i64 + (s.byte(k) - 48u8).to_i64()
+    }
+    v
+}
+
+priv fn month_at(s: str, i: u64) -> i64 {
+    if i + 3u64 > s.len() { return -1i64 }
+    let names = "janfebmaraprmayjunjulaugsepoctnovdec"
+    let three = s[i..s.floor_char_boundary(i + 3u64)].clone()
+    let m = std.text.ascii_lower_str(three)
+    if m.len() != 3u64 { return -1i64 }
+    for k in 0u64..12u64 {
+        if names[(k * 3u64)..(k * 3u64 + 3u64)] == m { return k.to_i64() + 1i64 }
+    }
+    -1i64
+}
+
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y0 - 1i64 } else { y0 }
+    let era = y / 400i64
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_tz_offset(s: str, e0: u64) -> (i64, u64) {
+    if at_is(s, e0, 90u8) {
+        return (0i64, e0 + 1u64)
+    }
+    let z = if at_is(s, e0, 32u8) { e0 + 1u64 } else { e0 }
+    if (at_is(s, z, 43u8) || at_is(s, z, 45u8)) && num_at(s, z + 1u64, 2u64) >= 0i64 {
+        let m_at = if at_is(s, z + 3u64, 58u8) { z + 4u64 } else { z + 3u64 }
+        let zm = num_at(s, m_at, 2u64)
+        if zm >= 0i64 && !is_dig(s, m_at + 2u64) {
+            let off = (num_at(s, z + 1u64, 2u64) * 60i64 + zm) * 60i64
+            if at_is(s, z, 45u8) { off = -off }
+            return (off, m_at + 2u64)
+        }
+    }
+    let tail = s[z..s.len()]
+    if tail.starts_with("UTC") || tail.starts_with("GMT") {
+        return (0i64, z + 3u64)
+    }
+    (0i64, e0)
+}
+
+// Parse hh:mm:ss with optional fractional seconds and timezone; missing zone defaults to UTC.
+priv fn clock_after(s: str, i: u64, y: i64, mo: i64, d: i64, syslog: bool) -> Option<ClockAt> {
+    if y < 0i64 || mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64 { return .None }
+    let h = num_at(s, i, 2u64)
+    let mi = num_at(s, i + 3u64, 2u64)
+    let sec = num_at(s, i + 6u64, 2u64)
+    if h < 0i64 || mi < 0i64 || sec < 0i64 || !at_is(s, i + 2u64, 58u8) || !at_is(s, i + 5u64, 58u8) {
+        return .None
+    }
+    let e = i + 8u64
+    let frac: i64 = 0i64
+    let scale: i64 = 1_000_000_000i64
+    if (at_is(s, e, 46u8) || at_is(s, e, 44u8)) && is_dig(s, e + 1u64) {
+        e += 1u64
+        while is_dig(s, e) {
+            if scale > 1i64 {
+                scale = scale / 10i64
+                frac += (s.byte(e) - 48u8).to_i64() * scale
+            }
+            e += 1u64
+        }
+    }
+    let (off, end_pos) = parse_tz_offset(s, e)
+    let secs = days_from_civil(y, mo, d) * 86400i64 + h * 3600i64 + mi * 60i64 + sec - off
+    .Some(ClockAt { ns: secs * 1_000_000_000i64 + frac, end: end_pos, syslog: syslog })
+}
+
+priv fn read_syslog_clock(s: str, i0: u64) -> Option<ClockAt> {
+    let i = i0
+    if month_at(s, i) < 0i64 && at_is(s, i + 3u64, 32u8) && month_at(s, i + 4u64) > 0i64 {
+        i += 4u64
+    }
+    let mo = month_at(s, i)
+    if mo <= 0i64 || !at_is(s, i + 3u64, 32u8) { return .None }
+    let two = num_at(s, i + 4u64, 2u64)
+    let d = if two > 0i64 {
+        two
+    } else if at_is(s, i + 4u64, 32u8) {
+        num_at(s, i + 5u64, 1u64)
+    } else {
+        -1i64
+    }
+    if d <= 0i64 || !at_is(s, i + 6u64, 32u8) { return .None }
+    let .Some(c) = clock_after(s, i + 7u64, ASSUMED_YEAR, mo, d, true) else { return .None }
+    let y = num_at(s, c.end + 1u64, 4u64)
+    if y >= 1990i64 && at_is(s, c.end, 32u8) && !is_dig(s, c.end + 5u64) {
+        if clock_after(s, i + 7u64, y, mo, d, false) is .Some(c2) {
+            return .Some(ClockAt { ns: c2.ns, end: c.end + 5u64, syslog: false })
+        }
+    }
+    .Some(c)
+}
+
+priv fn read_clock(s: str, i: u64) -> Option<ClockAt> {
+    if num_at(s, i, 4u64) >= 1990i64 &&
+        (at_is(s, i + 4u64, 45u8) || at_is(s, i + 4u64, 47u8)) &&
+        num_at(s, i + 5u64, 2u64) > 0i64 &&
+        num_at(s, i + 8u64, 2u64) > 0i64 &&
+        (at_is(s, i + 10u64, 84u8) || at_is(s, i + 10u64, 32u8)) {
+        return clock_after(s, i + 11u64, num_at(s, i, 4u64), num_at(s, i + 5u64, 2u64), num_at(s, i + 8u64, 2u64), false)
+    }
+    if num_at(s, i, 2u64) > 0i64 && month_at(s, i + 3u64) > 0i64 && num_at(s, i + 7u64, 4u64) > 0i64 {
+        return clock_after(s, i + 12u64, num_at(s, i + 7u64, 4u64), month_at(s, i + 3u64), num_at(s, i, 2u64), false)
+    }
+    read_syslog_clock(s, i)
+}
+
+pub fn any_time(v: str) -> Option<i64> {
+    if parse_ts_str(v) is .Some(n) { return .Some(n) }
+    if read_clock(v, 0u64) is .Some(c) { return .Some(c.ns) }
+    let dot = v.find(".") catch { std.NotFound { .. } => 0u64 }
+    if dot >= 10u64 && only_digits_and(v, ".") {
+        if parse_ts_str(v[0u64..dot]) is .Some(n) {
+            let scale: i64 = 1_000_000_000i64
+            let out_ns = n
+            for i in (dot + 1u64)..v.len() {
+                if scale > 1i64 {
+                    scale = scale / 10i64
+                    out_ns += (v.byte(i) - 48u8).to_i64() * scale
+                }
+            }
+            return .Some(out_ns)
+        }
+    }
+    .None
+}
+
+priv fn strip_marks(t: str) -> str {
+    let a: u64 = 0u64
+    let b = t.len()
+    while a < b && (at_is(t, a, 91u8) || at_is(t, a, 40u8) || at_is(t, a, 60u8) || at_is(t, a, 124u8)) {
+        a += 1u64
+    }
+    while b > a && (at_is(t, b - 1u64, 93u8) || at_is(t, b - 1u64, 41u8) || at_is(t, b - 1u64, 62u8) || at_is(t, b - 1u64, 58u8) || at_is(t, b - 1u64, 44u8) || at_is(t, b - 1u64, 124u8)) {
+        b -= 1u64
+    }
+    t[a..b].clone()
+}
+
+priv fn canonical_level_word(low: str) -> str {
+    if low == "error" || low == "err" || low == "eror" || low == "severe" || low == "fail" { return "error" }
+    if low == "fatal" || low == "ftl" || low == "critical" || low == "crit" || low == "panic" || low == "emerg" || low == "alert" { return "fatal" }
+    if low == "warn" || low == "warning" || low == "wrn" { return "warn" }
+    if low == "info" || low == "inf" || low == "notice" || low == "log" || low == "information" || low == "note" || low == "system" { return "info" }
+    if low == "debug" || low == "dbg" || low == "trace" || low == "trc" || low == "dbug" { return "debug" }
+    ""
+}
+
+// Trust a level token only when capitalized, bracketed, or directly after the timestamp.
+priv fn level_word(tok: str, first: bool) -> str {
+    let core = strip_marks(tok)
+    let boxed = at_is(tok, 0u64, 91u8) || at_is(tok, 0u64, 60u8) || at_is(tok, 0u64, 40u8)
+    if boxed && core.contains(":") {
+        let parts = core.split(":")
+        let tail = canonical_level_word(std.text.ascii_lower_str(parts[parts.len() - 1u64]))
+        if !tail.is_empty() { return tail }
+    }
+    if core.len() < 3u64 || core.len() > 11u64 { return "" }
+    let marked = boxed || core == std.text.ascii_upper_str(core) || first
+    if !marked { return "" }
+    canonical_level_word(std.text.ascii_lower_str(core))
+}
+
+priv fn token_end(s: str, i: u64) -> u64 {
+    let e = i
+    if at_is(s, i, 91u8) {
+        while e < s.len() && s.byte(e) != 93u8 { e += 1u64 }
+        if e < s.len() {
+            e += 1u64
+            if at_is(s, e, 58u8) { e += 1u64 }
+            return e
+        }
+        e = i
+    }
+    while e < s.len() && s.byte(e) != 32u8 && s.byte(e) != 9u8 { e += 1u64 }
+    e
+}
+
+priv fn skip_blank(s: str, i0: u64) -> u64 {
+    let i = i0
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    i
+}
+
+priv fn only_digits_and(t: str, extra: str) -> bool {
+    if t.is_empty() { return false }
+    let seen = false
+    for i in 0u64..t.len() {
+        if std.text.is_ascii_digit(t.byte(i)) { seen = true; continue }
+        if !extra.contains(t[i..(i + 1u64)]) { return false }
+    }
+    seen
+}
+
+priv fn is_thread_name(t: str) -> bool {
+    let l = std.text.ascii_lower_str(t)
+    l == "main" || l.contains("exec") || l.contains("thread") || l.contains("pool") ||
+        l.contains("worker") || l.starts_with("nio") || l.starts_with("http-") || l.starts_with("mainprocess")
+}
+
+priv fn is_logger_name(t: str) -> bool {
+    if !t.contains(".") || t.contains("/") || t.contains("=") || t.contains("(") || t.contains("\"") || t.len() < 5u64 {
+        return false
+    }
+    if !is_letter(t.byte(0u64)) || !is_letter(t.byte(t.len() - 1u64)) { return false }
+    let parts = t.split(".")
+    for p in parts { if p.is_empty() { return false } }
+    parts.len() >= 2u64
+}
+
+priv fn is_name(t: str) -> bool {
+    if t.is_empty() || t.len() > 60u64 { return false }
+    let letters = false
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if is_letter(b) { letters = true; continue }
+        if std.text.is_ascii_digit(b) || b == 45u8 || b == 95u8 || b == 46u8 { continue }
+        return false
+    }
+    letters
+}
+
+priv fn pri_level(sev: i64) -> str {
+    if sev <= 2i64 { return "fatal" }
+    if sev == 3i64 { return "error" }
+    if sev == 4i64 { return "warn" }
+    if sev <= 6i64 { return "info" }
+    "debug"
+}
+
+priv fn empty_header(line: str) -> Header {
+    Header { ts_ns: .None, level: "", service: "", pod: "", status: "", frame: "", msg: line.trim(), extras: [], matched: false }
+}
+
+priv fn key_end(s: str, i: u64) -> u64 {
+    let e = i
+    while e < s.len() {
+        let b = s.byte(e)
+        if is_letter(b) || std.text.is_ascii_digit(b) || b == 95u8 || b == 46u8 || b == 45u8 || b == 64u8 || b == 47u8 {
+            e += 1u64
+            continue
+        }
+        break
+    }
+    if e > i && at_is(s, e, 61u8) { return e }
+    i
+}
+
+priv fn is_logfmt_id_key(k: str) -> bool {
+    k == "traceid" || k == "trace_id" || k == "request_id" || k == "reqid" || k == "spanid" || k == "span_id"
+}
+
+priv struct LogfmtAccum {
+    pub msg: str = "",
+    pub err: str = "",
+    pub rest: str = "",
+}
+
+priv fn apply_logfmt_field(raw_key: str, v: str, mut h: Header, mut acc: LogfmtAccum) {
+    let k = std.text.ascii_lower_str(raw_key)
+    if k == "ts" || k == "time" || k == "timestamp" || k == "t" || k == "@timestamp" {
+        if h.ts_ns is .None { h.ts_ns = any_time(v) }
+        return
+    }
+    if k == "level" || k == "lvl" || k == "severity" || k == "detected_level" {
+        h.level = normalize_level(v)
+        return
+    }
+    if k == "at" && h.level.is_empty() {
+        let lv = canonical_level_word(std.text.ascii_lower_str(v))
+        if !lv.is_empty() {
+            h.level = lv
+            return
+        }
+    }
+    if k == "msg" || k == "message" { acc.msg = v.clone(); return }
+    if k == "err" || k == "error" { acc.err = v.clone(); return }
+    if k == "service" || k == "service_name" || k == "app" || k == "component" || k == "logger" {
+        if h.service.is_empty() { h.service = v.clone() }
+        return
+    }
+    if k == "caller" || k == "source" { h.frame = v.clone(); return }
+    if is_logfmt_id_key(k) { return }
+    if (k == "status" || k == "status_code" || k == "code") && v.len() == 3u64 && only_digits_and(v, "") {
+        h.status = v.clone()
+    }
+    h.extras.push(FieldValue { key: raw_key.clone(), text: v.clone() })
+    acc.rest = if acc.rest.is_empty() { "$k=$v" } else { "${acc.rest} $k=$v" }
+}
+
+priv fn read_logfmt_val(s: str, a: u64) -> (str, u64) {
+    if at_is(s, a, 34u8) {
+        let e = a + 1u64
+        while e < s.len() && !(s.byte(e) == 34u8 && s.byte(e - 1u64) != 92u8) { e += 1u64 }
+        let val = s[(a + 1u64)..e].clone()
+        return (val, if e < s.len() { e + 1u64 } else { e })
+    }
+    let e = a
+    while e < s.len() && s.byte(e) != 32u8 { e += 1u64 }
+    (s[a..e].clone(), e)
+}
+
+priv fn finalize_logfmt_msg(acc: LogfmtAccum) -> str {
+    if !acc.msg.is_empty() && !acc.err.is_empty() { return "${acc.msg}: ${acc.err}" }
+    if !acc.msg.is_empty() { return acc.msg.clone() }
+    if !acc.err.is_empty() { return acc.err.clone() }
+    acc.rest.clone()
+}
+
+priv fn read_logfmt(s: str, mut h: Header) -> bool {
+    let i = skip_blank(s, 0u64)
+    if key_end(s, i) == i { return false }
+    let pairs: u64 = 0u64
+    let words: u64 = 0u64
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    while i < s.len() {
+        let ke = key_end(s, i)
+        if ke == i {
+            words += 1u64
+            i = skip_blank(s, token_end(s, i))
+            continue
+        }
+        keys.push(s[i..ke].clone())
+        let (v, next_i) = read_logfmt_val(s, ke + 1u64)
+        vals.push(v)
+        pairs += 1u64
+        i = skip_blank(s, next_i)
+    }
+    if pairs < 2u64 || words > pairs { return false }
+    let acc = LogfmtAccum {}
+    for n in 0u64..keys.len() {
+        apply_logfmt_field(keys[n], vals[n], mut h, mut acc)
+    }
+    h.msg = finalize_logfmt_msg(acc)
+    h.matched = true
+    true
+}
+
+priv fn collect_access_measures(after: str, skip_first: bool, limit: u64, mut extras: Vec<FieldValue>) {
+    let n: u64 = 0u64
+    for t in after.split(" ") {
+        if parse_measure(t) is .Some(_) {
+            n += 1u64
+            if (!skip_first || n > 1u64) && n < limit {
+                extras.push(FieldValue { key: "number $n after the status", text: t.clone() })
+            }
+        }
+    }
+}
+
+priv fn find_access_status(front: str, after: str) -> str {
+    let code = num_at(after, 0u64, 3u64)
+    if code >= 100i64 && code < 600i64 && !is_dig(after, 3u64) {
+        return after[0u64..3u64].clone()
+    }
+    for t in front.split(" ") {
+        if t.len() == 3u64 {
+            let c = num_at(t, 0u64, 3u64)
+            if c >= 100i64 && c < 600i64 { return t.clone() }
+        }
+    }
+    ""
+}
+
+priv fn read_access_ts(s: str, front: str, q: u64) -> Option<i64> {
+    let br = s.find("[") catch { std.NotFound { .. } => s.len() }
+    if br < q {
+        if read_clock(s, br + 1u64) is .Some(c) { return .Some(c.ns) }
+    }
+    if read_clock(s, 0u64) is .Some(c) { return .Some(c.ns) }
+    for t in front.split(" ") {
+        if t.contains("T") {
+            if any_time(t) is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+// Parse quoted HTTP access logs: nginx, Apache, Traefik CLF, ALB, and HAProxy.
+priv fn read_access(s: str, mut h: Header) -> bool {
+    let q = s.find("\"") catch { std.NotFound { .. } => { return false } }
+    let e = q + 1u64
+    while e < s.len() && s.byte(e) != 34u8 { e += 1u64 }
+    if e >= s.len() { return false }
+    let req = s[(q + 1u64)..e].clone()
+    let parts = req.split(" ")
+    if parts.len() < 2u64 || !req.contains("HTTP/") { return false }
+    let front = s[0u64..q].clone()
+    let after = s[(e + 1u64)..s.len()].trim().clone()
+    let status = find_access_status(front, after)
+    if status.is_empty() { return false }
+    if h.ts_ns is .None { h.ts_ns = read_access_ts(s, front, q) }
+    let url = parts[1u64].clone()
+    let query = url.find("?") catch { std.NotFound { .. } => url.len() }
+    h.msg = "${parts[0u64]} ${url[0u64..query]}"
+    h.status = status.clone()
+    if h.level.is_empty() { h.level = if status.starts_with("5") { "error" } else { "info" } }
+    collect_access_measures(after, true, 6u64, mut h.extras)
+    h.matched = true
+    true
+}
+
+priv fn is_http_method(m: str) -> bool {
+    m == "GET" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" || m == "HEAD" || m == "OPTIONS"
+}
+
+// Parse Express and morgan request lines: "POST /cart 500 94.381 ms - 64".
+priv fn read_short_access(s: str, mut h: Header) -> bool {
+    let me = token_end(s, 0u64)
+    let m = s[0u64..me].clone()
+    if !is_http_method(m) { return false }
+    let u = skip_blank(s, me)
+    let ue = token_end(s, u)
+    if !at_is(s, u, 47u8) { return false }
+    let c = skip_blank(s, ue)
+    let code = num_at(s, c, 3u64)
+    if code < 100i64 || code > 599i64 || is_dig(s, c + 3u64) { return false }
+    let path = s[u..ue].clone()
+    let q = path.find("?") catch { std.NotFound { .. } => path.len() }
+    h.msg = "$m ${path[0u64..q]}"
+    h.status = s[c..(c + 3u64)].clone()
+    if h.level.is_empty() { h.level = if h.status.starts_with("5") { "error" } else { "info" } }
+    let after = s[(c + 3u64)..s.len()].trim().clone()
+    collect_access_measures(after, false, 4u64, mut h.extras)
+    h.matched = true
+    true
+}
+
+priv fn read_kubectl_prefix(s: str, mut h: Header) -> u64 {
+    if !s.starts_with("[pod/") { return 0u64 }
+    let e = token_end(s, 0u64)
+    if e <= 6u64 { return 0u64 }
+    let who = s[5u64..(e - 1u64)].clone()
+    let p = who.split("/")
+    h.pod = p[0u64].clone()
+    if p.len() > 1u64 { h.service = p[1u64].clone() }
+    h.matched = true
+    skip_blank(s, e)
+}
+
+// Parse syslog <PRI> prefix and full RFC 5424 envelopes; returns (new_pos, done).
+priv fn read_syslog_pri(s: str, i0: u64, mut h: Header) -> (u64, bool) {
+    if !at_is(s, i0, 60u8) || !is_dig(s, i0 + 1u64) { return (i0, false) }
+    let e = i0 + 1u64
+    while is_dig(s, e) { e += 1u64 }
+    if !at_is(s, e, 62u8) || e - i0 > 4u64 { return (i0, false) }
+    let pri = num_at(s, i0 + 1u64, e - i0 - 1u64)
+    h.level = pri_level(pri % 8i64)
+    let i = e + 1u64
+    if !at_is(s, i, 49u8) || !at_is(s, i + 1u64, 32u8) { return (i, false) }
+    let .Some(c) = read_clock(s, i + 2u64) else { return (i, false) }
+    h.ts_ns = .Some(c.ns)
+    let j = skip_blank(s, c.end)
+    let f: Vec<str> = []
+    while f.len() < 4u64 && j < s.len() {
+        let te = token_end(s, j)
+        f.push(s[j..te].clone())
+        j = skip_blank(s, te)
+    }
+    if f.len() != 4u64 { return (i, false) }
+    h.pod = f[0u64].clone()
+    h.service = f[1u64].clone()
+    j = skip_blank(s, token_end(s, j))
+    h.msg = s[j..s.len()].clone()
+    h.matched = true
+    (s.len(), true)
+}
+
+priv fn read_klog(s: str, i: u64, mut h: Header) -> bool {
+    if i + 5u64 >= s.len() { return false }
+    let tag = s.byte(i)
+    if tag != 73u8 && tag != 87u8 && tag != 69u8 && tag != 70u8 { return false }
+    if num_at(s, i + 1u64, 4u64) <= 0i64 || !at_is(s, i + 5u64, 32u8) { return false }
+    let .Some(c) = clock_after(s, i + 6u64, ASSUMED_YEAR, num_at(s, i + 1u64, 2u64), num_at(s, i + 3u64, 2u64), false) else {
+        return false
+    }
+    h.ts_ns = .Some(c.ns)
+    h.level = if tag == 69u8 { "error" } else if tag == 87u8 { "warn" } else if tag == 70u8 { "fatal" } else { "info" }
+    let cut = s.find("] ") catch { std.NotFound { .. } => s.len() }
+    if cut >= s.len() { return false }
+    let fs = cut
+    while fs > 0u64 && s.byte(fs - 1u64) != 32u8 { fs -= 1u64 }
+    h.frame = s[fs..cut].clone()
+    h.msg = s[(cut + 2u64)..s.len()].clone()
+    h.matched = true
+    true
+}
+
+priv fn scan_leading_clock(s: str, i0: u64, mut h: Header) -> (u64, bool) {
+    let start = i0
+    for _ in 0u64..3u64 {
+        let ci = if at_is(s, start, 91u8) || at_is(s, start, 40u8) { start + 1u64 } else { start }
+        if read_clock(s, ci) is .Some(c) {
+            h.ts_ns = .Some(c.ns)
+            let next_i = c.end
+            while at_is(s, next_i, 93u8) || at_is(s, next_i, 58u8) || at_is(s, next_i, 44u8) {
+                next_i += 1u64
+            }
+            h.matched = true
+            return (next_i, c.syslog)
+        }
+        let te = token_end(s, start)
+        if te >= s.len() { break }
+        let lv = level_word(s[start..te], false)
+        if !lv.is_empty() && h.level.is_empty() { h.level = lv }
+        start = skip_blank(s, te)
+    }
+    if !h.level.is_empty() && (at_is(s, i0, 91u8) || at_is(s, i0, 60u8)) {
+        h.matched = true
+        return (token_end(s, i0), false)
+    }
+    (i0, false)
+}
+
+priv fn scan_syslog_fields(s: str, i0: u64, mut h: Header) -> u64 {
+    let a = skip_blank(s, i0)
+    let he = token_end(s, a)
+    h.pod = s[a..he].clone()
+    let i = skip_blank(s, he)
+    let te = token_end(s, i)
+    let t = strip_marks(s[i..te])
+    if te > i && at_is(s, te - 1u64, 58u8) {
+        let br = t.find("[") catch { std.NotFound { .. } => t.len() }
+        h.service = t[0u64..br].clone()
+        return te
+    }
+    i
+}
+
+priv fn is_header_sep(t: str, matched: bool) -> bool {
+    t == "-" || t == "--" || t == ":" || t == "|" || t == "---" ||
+        t == "stdout" || t == "stderr" || ((t == "F" || t == "P") && matched) || t == "*"
+}
+
+priv fn consume_bracket_token(t: str, mut h: Header) -> bool {
+    let inner = strip_marks(t)
+    if inner.contains(":") || inner.contains("-0") || is_thread_name(inner) || inner.starts_with("MY-") {
+        return true
+    }
+    if is_name(inner) {
+        if h.service.is_empty() { h.service = inner }
+        return true
+    }
+    false
+}
+
+priv fn consume_service_token(s: str, t: str, te: u64, mut h: Header) -> bool {
+    if t.ends_with("]:") && t.contains("[") {
+        let br = t.find("[") catch { std.NotFound { .. } => 0u64 }
+        if br > 0u64 && is_name(t[0u64..br]) {
+            if h.service.is_empty() { h.service = t[0u64..br].clone() }
+            return true
+        }
+    }
+    if is_name(t) {
+        let nx = skip_blank(s, te)
+        let ne = token_end(s, nx)
+        let next = s[nx..ne].clone()
+        if next.ends_with("]:") && next.contains("[") {
+            h.pod = t.clone()
+            return true
+        }
+    }
+    let bare = strip_marks(t)
+    if is_logger_name(bare) || (is_name(bare) && (t.ends_with(":") || s[te..s.len()].starts_with(" - "))) {
+        if h.service.is_empty() { h.service = bare }
+        return true
+    }
+    false
+}
+
+priv fn scan_header_tokens(s: str, i0: u64, mut h: Header) -> u64 {
+    let i = i0
+    let first = true
+    for _ in 0u64..9u64 {
+        i = skip_blank(s, i)
+        if i >= s.len() { break }
+        let te = token_end(s, i)
+        let t = s[i..te].clone()
+        if is_header_sep(t, h.matched) { i = te; continue }
+        let lv = level_word(t, first && h.matched)
+        if !lv.is_empty() && h.level.is_empty() {
+            h.level = lv
+            h.matched = true
+            i = te
+            continue
+        }
+        if !h.matched { break }
+        first = false
+        if only_digits_and(strip_marks(t), "#:.*") { i = te; continue }
+        if t.starts_with("[") {
+            if consume_bracket_token(t, mut h) { i = te; continue }
+            break
+        }
+        if consume_service_token(s, t, te, mut h) { i = te; continue }
+        break
+    }
+    i
+}
+
+pub fn read_header(line: str) -> Header {
+    let h = empty_header(line)
+    let s = h.msg.clone()
+    let i = read_kubectl_prefix(s, mut h)
+    let (i_after_pri, pri_done) = read_syslog_pri(s, i, mut h)
+    if pri_done { return h }
+    i = i_after_pri
+    let body = s[i..s.len()].clone()
+    if read_access(body, mut h) || read_short_access(body, mut h) || read_logfmt(body, mut h) {
+        return h
+    }
+    if read_klog(s, i, mut h) { return h }
+    let (i_after_clock, is_syslog) = scan_leading_clock(s, i, mut h)
+    i = if is_syslog { scan_syslog_fields(s, i_after_clock, mut h) } else { i_after_clock }
+    i = scan_header_tokens(s, i, mut h)
+    if h.matched {
+        let rest = s[(if i > s.len() { s.len() } else { i })..s.len()].trim().clone()
+        if !read_short_access(rest, mut h) && !read_logfmt(rest, mut h) {
+            h.msg = rest
+        }
+    }
+    h
+}

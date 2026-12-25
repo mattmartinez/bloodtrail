@@ -5,6 +5,10 @@ priv fn assert_near(actual: f64, expected: f64, tol: f64) needs { std.test.Asser
     assert diff <= tol
 }
 
+priv fn assign_rec(m: JointMiner, rec: LogRecord) -> u64 {
+    miner_assign_tokens(m, rec, tokenize_and_mask(rec.message))
+}
+
 priv fn make_rec(svc: str, lvl: str, msg: str, evt: str, err_t: str, code: str, frame: str) -> LogRecord {
     LogRecord {
         line_no: 1u64,
@@ -20,6 +24,7 @@ priv fn make_rec(svc: str, lvl: str, msg: str, evt: str, err_t: str, code: str, 
         top_frame: frame.clone(),
         message: msg.clone(),
         raw_excerpt: msg.clone(),
+        extras: [],
     }
 }
 
@@ -308,11 +313,10 @@ test "template masks every atom kind, preserves non-matches, and deduplicates cl
         "sess_<ID>", "job_<ID>", "span_<ID>", "k=<DUR>",
     ]
 
-    let kept = tokenize_and_mask("1.2.3 10.0.10.42:abc 10.0.10.1234 550e8400-e29b-41d4-a716-44665544000g ms mb 14:05:09.ab 49:CC 0xzz abcdefab bad-nothex12-xk2lp req_1")
+    let kept = tokenize_and_mask("1.2.3 10.0.10.42:abc 10.0.10.1234 ms mb 14:05:09.ab 49:CC 0xzz abcdefab cookie67400151b0df5c00019b39f5 2026-12-23")
     assert kept == [
-        "1.2.3", "10.0.10.42:abc", "10.0.10.1234",
-        "550e8400-e29b-41d4-a716-44665544000g", "ms", "mb",
-        "14:05:09.ab", "49:CC", "0xzz", "abcdefab", "bad-nothex12-xk2lp", "req_1",
+        "<N>.<N>.<N>", "<N>.<N>.<N>.<N>:abc", "<N>.<N>.<N>.<N>",
+        "ms", "mb", "<N>:<N>:<N>.ab", "<N>:CC", "<N>xzz", "abcdefab", "cooki<HEX>", "<DATE>",
     ]
 
     let seps = tokenize_and_mask("a\tb\nc\rd,e;f(g)h[i]j{k}l\"m'n")
@@ -326,7 +330,7 @@ test "template masks every atom kind, preserves non-matches, and deduplicates cl
     let r_b = make_rec("api", "error", "failed reading shard beta now", "/items/100", "IoErr", "500", "f.go:1")
     let r_c = make_rec("api", "error", "failed reading shard gamma now", "/items/101", "IoErr", "500", "f.go:1")
     let r_d = make_rec("api", "error", "failed totally different words here", "/items/102", "IoErr", "500", "f.go:1")
-    assert build_struct_key(r_a) == "api|error|/items/<ID>|IoErr|500|f.go:1"
+    assert build_struct_key(r_a) == "api|error|/items/<ID>|IoErr|500|f.go:"
 
     miner_observe(mut m, r_a)
     miner_observe(mut m, r_b)
@@ -356,8 +360,8 @@ test "template masks every atom kind, preserves non-matches, and deduplicates cl
         template: "failed reading shard exact now",
     })
     miner_finalize(mut m)
-    assert miner_assign(m, exact_rec) == 2u64
-    assert miner_assign(m, r_c) == 0u64
+    assert assign_rec(m, exact_rec) == 2u64
+    assert assign_rec(m, r_c) == 0u64
 }
 
 test "diff checks approx_ln, time bins, service volumes, pods, traces, scores, and silence deduplication" {
@@ -542,11 +546,11 @@ test "render covers colors, long durations, utf8 truncation, overflow beats, qui
     // Quiet-only incident exercises quiet headline, absent folding, and caveat row in text output.
     let q_base = std.bytes.Bytes.new()
     q_base.push_str("{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n")
-    for i in 0u64..6u64 {
-        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i}:00Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job alpha\"}\n")
-        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i}:10Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job beta\"}\n")
+    for i in 0u64..12u64 {
+        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i / 2u64}:${if i % 2u64 == 0u64 { "00" } else { "30" }}Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job alpha\"}\n")
+        q_base.push_str("{\"ts\":\"2026-12-23T13:0${i / 2u64}:${if i % 2u64 == 0u64 { "10" } else { "40" }}Z\",\"service\":\"cron\",\"level\":\"info\",\"msg\":\"job beta\"}\n")
     }
-    let q_inc = parse_ndjson_content("qi.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n")
+    let q_inc = parse_ndjson_content("qi.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n{\"ts\":\"2026-12-23T14:05:40Z\",\"service\":\"other\",\"level\":\"info\",\"msg\":\"alive\"}\n")
     let q_rep = run_diff([parse_ndjson_content("qb.ndjson", q_base.to_str()?)], q_inc, DiffConfig {})
     let q_story = render_story_report(q_rep, true)
     assert q_story.contains("cron (absent):")
@@ -603,7 +607,7 @@ test "parse and template edge boundaries kill remaining operator mutants" {
     assert m2.clusters[0u64].template == "read db shard <*> now"
     miner_finalize(mut m2)
     let fallback_rec = make_rec("api", "error", "read db shard four later", "", "", "", "")
-    assert miner_assign(m2, fallback_rec) == 0u64
+    assert assign_rec(m2, fallback_rec) == 0u64
 }
 
 test "diff checks bucket tier order, exact rates, mixed scores, and earliest anomaly preservation" {

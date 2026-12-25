@@ -166,6 +166,7 @@ def fetch_window_records(
     seen_keys: set[tuple[int, str, str]] = set()
     for q in queries:
         cursor = start_ns
+        query_keys: set[tuple[int, str, str]] = set()
         while cursor < end_ns:
             data = loki_get_json(
                 base_url,
@@ -180,6 +181,7 @@ def fetch_window_records(
                 headers,
             )
             streams = data.get("data", {}).get("result", [])
+            batch: list[tuple[int, dict]] = []
             batch_count = 0
             max_ts = cursor
             for stream in streams:
@@ -198,13 +200,21 @@ def fetch_window_records(
                     dedupe = (ts_ns, svc, line)
                     if dedupe in seen_keys:
                         continue
-                    seen_keys.add(dedupe)
-                    records.append((ts_ns, {"ts": str(ts_ns), "labels": labels, "line": line}))
-            if batch_count < BATCH_LIMIT:
+                    query_keys.add(dedupe)
+                    batch.append((ts_ns, {"ts": str(ts_ns), "labels": labels, "line": line}))
+            full = batch_count >= BATCH_LIMIT
+            if full and max_ts > cursor:
+                # Full pages can end mid-timestamp, so re-read max_ts on the next page.
+                batch = [r for r in batch if r[0] < max_ts]
+            elif full:
+                sys.stderr.write(
+                    f"btfetch: warning: more than {BATCH_LIMIT} lines share timestamp {max_ts}, some are missing\n"
+                )
+            records.extend(batch)
+            if not full:
                 break
-            if max_ts < cursor:
-                break
-            cursor = max_ts + 1
+            cursor = max_ts if max_ts > cursor else max_ts + 1
+        seen_keys |= query_keys
     records.sort(key=lambda item: item[0])
     return records
 
@@ -240,8 +250,9 @@ def compute_windows(
     window_secs: int,
     before_deploy_utc: dt.datetime | None,
     include_yesterday: bool,
+    steps_back: int = 0,
 ) -> tuple[tuple[dt.datetime, dt.datetime], list[tuple[str, dt.datetime, dt.datetime]]]:
-    lead_in_secs = min(300, max(60, window_secs // 5))
+    lead_in_secs = window_secs // 2 + steps_back * window_secs
     inc_start = alert_utc - dt.timedelta(seconds=lead_in_secs)
     desired_end = inc_start + dt.timedelta(seconds=window_secs)
     inc_end = min(desired_end, now_utc)
@@ -254,7 +265,7 @@ def compute_windows(
         b0_end = before_deploy_utc - dt.timedelta(minutes=5)
         baselines.append(("pre_deploy", b0_end - dur, b0_end))
     else:
-        b0_end = alert_utc - dt.timedelta(minutes=15)
+        b0_end = inc_start
         baselines.append(("pre_alert", b0_end - dur, b0_end))
 
     if include_yesterday:
@@ -279,6 +290,7 @@ def run_btfetch(args: argparse.Namespace) -> int:
         requested_secs,
         before_deploy_utc,
         not args.no_yesterday,
+        args.steps_back,
     )
 
     inc_secs = int((inc_end - inc_start).total_seconds())
@@ -296,6 +308,7 @@ def run_btfetch(args: argparse.Namespace) -> int:
                 new_secs,
                 before_deploy_utc,
                 not args.no_yesterday,
+                args.steps_back,
             )
             inc_secs = int((inc_end - inc_start).total_seconds())
 
@@ -371,17 +384,26 @@ def run_btfetch(args: argparse.Namespace) -> int:
         common_flags.append("--partial-window")
 
     receipts_path = os.path.join(work, "receipts.json")
-    json_proc = subprocess.run(bt_cmd + ["--compact", "--timeline"] + common_flags, capture_output=True, text=True)
-    if json_proc.returncode not in (0, 3):
-        sys.stderr.write(json_proc.stderr)
-        return json_proc.returncode
-    with open(receipts_path, "w", encoding="utf-8") as f:
-        f.write(json_proc.stdout)
+    diff_proc = subprocess.run(
+        bt_cmd + ["--format", args.format, "--receipts-out", receipts_path, "--timeline"] + common_flags,
+        capture_output=True,
+        text=True,
+    )
+    if diff_proc.returncode not in (0, 3):
+        sys.stderr.write(diff_proc.stderr)
+        return diff_proc.returncode
 
-    story_proc = subprocess.run(bt_cmd + ["--format", "story"] + common_flags, capture_output=True, text=True)
-    if story_proc.returncode not in (0, 3):
-        sys.stderr.write(story_proc.stderr)
-        return story_proc.returncode
+    with open(receipts_path, encoding="utf-8") as f:
+        receipts_data = json.load(f)
+    if (
+        before_deploy_utc is None
+        and receipts_data.get("summary", {}).get("change_predates_window")
+        and args.steps_back < 3
+    ):
+        shutil.rmtree(work, ignore_errors=True)
+        args.steps_back += 1
+        sys.stderr.write(f"btfetch: the change started before {fmt_rfc3339(inc_start)}, looking further back\n")
+        return run_btfetch(args)
 
     print(f"workdir={work}")
     print(f"receipts={receipts_path}")
@@ -390,8 +412,8 @@ def run_btfetch(args: argparse.Namespace) -> int:
         print(f"baseline_{bm['label']}={bm['path']}")
     print(f"meta={meta_path}")
     print()
-    sys.stdout.write(story_proc.stdout)
-    return json_proc.returncode
+    sys.stdout.write(diff_proc.stdout)
+    return diff_proc.returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -408,6 +430,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grafana-url", default="", help="Grafana base URL (overrides BLOODTRAIL_GRAFANA_URL)")
     ap.add_argument("--loki-uid", default="", help="Grafana Loki datasource UID (overrides BLOODTRAIL_LOKI_UID)")
     ap.add_argument("--loki-addr", default="", help="Direct Loki base URL (overrides LOKI_ADDR)")
+    ap.add_argument("--steps-back", type=int, default=0, help="Move the windows this many window lengths further back")
+    ap.add_argument("--format", choices=["digest", "story"], default="digest", help="Summary format printed to stdout (default: digest)")
     ap.add_argument("--max-lines", type=int, default=200000, help="Shorten window when incident exceeds this line count (default: 200000)")
     ap.add_argument("--skip-count-check", action="store_true", help="Skip pre-flight count_over_time line count query")
     ap.add_argument("--top", type=int, default=40, help="Pass --top to bloodtrail (default: 40)")

@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.0
+
+### Changes
+
+- Upgrade the Blood toolchain pin to 0.0.22 across CI, release builds, and documentation, and sync `package.blood` to `0.2.0`.
+- Add `--format html` to log comparisons and `show --receipts`. Each report includes the interactive viewer, fonts, and receipts in one offline file. The WebAssembly wrapper now finishes writing large reports before it exits.
+- Improve template masking and diff accuracy by masking embedded hex IDs, digits, and plain dates, normalizing `key=value` pairs, ignoring line numbers in stack-frame grouping keys, detecting word flips, status flips, latency spikes, and hidden field shifts (`shifted` bucket, `V1`, `V2`, ...), detecting failing-line shared factors (`failing_lines_share`), estimating step-change onset times (`onset_ts`), reporting new pod starts (`pod_started`), gating `first_changed_id` on statistical evidence (`strong_evidence` and `clear_change`), and replacing malformed UTF-8 bytes with U+FFFD instead of rejecting files (`bloodtrail/v0.6`).
+- Add `--format digest`, `--receipts-out <FILE>`, `pre_onset_lines`, and `bloodtrail show --receipts <FILE> [ID]` (with native and WebAssembly file-output parity) so agents read a 1 to 3 KB summary instead of full JSON receipts, and update `skills/bloodtrail/SKILL.md`.
+- Fix `btfetch` window coverage by making the pre-alert baseline contiguous with the incident window, preserving repeated identical-timestamp lines and page boundaries, stepping back up to three windows when `change_predates_window` is true, and printing `--format digest` by default in a single `bloodtrail` pass.
+- Add broad log format coverage in `header.blood` and `parse.blood` across 49 log formats including OTLP multi-record JSON (`resourceLogs`), Traefik, Envoy, Caddy, Docker, FireLens, CloudWatch, GCP, Fluent Bit, Serilog CLEF, MongoDB, zap, pino, structlog, `logfmt`, nginx, Apache, HAProxy, AWS ALB, Express, klog, syslog, log4j, Spring Boot, Python logging, PostgreSQL, MySQL, Redis, CoreDNS, and Heroku router, and emit `DiffStatus.no_timestamps` (exit `3`) when timeless files lack explicit duration overrides.
+- Add `bench/quick_gate.py` (wired into CI), `bench/score_real.py`, `bench/README.md`, and `TODO.md`.
+
 ## v0.1.3
 
 ### Changes

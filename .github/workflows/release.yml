@@ -40,11 +40,11 @@ jobs:
             sudo apt-get install -y -qq clang
           fi
 
-      - name: Install Blood 0.0.20
+      - name: Install Blood 0.0.22
         run: |
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.20
+          sh /tmp/blood-install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and build native binary
@@ -54,6 +54,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
+          python3 tools/embed_viewer.py --check
           blood check --all-errors
           blood test
           blood build --release -o ./bloodtrail
@@ -81,7 +82,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Blood 0.0.20, Clang 19+, and lld
+      - name: Install Blood 0.0.22, Clang 19+, and lld
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -95,7 +96,7 @@ jobs:
             echo "BLOOD_WASM_LD=$(command -v wasm-ld-19)" >> "$GITHUB_ENV"
           fi
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
-          sh /tmp/blood-install.sh --version 0.0.20
+          sh /tmp/blood-install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Build and verify portable WebAssembly bundle
@@ -112,6 +113,8 @@ jobs:
           ./bloodtrail -b bench/corpus/01_pool_exhaustion/base.ndjson -i bench/corpus/01_pool_exhaustion/inc.ndjson > /tmp/nat.json
           node bin/bloodtrail-wasm -b bench/corpus/01_pool_exhaustion/base.ndjson -i bench/corpus/01_pool_exhaustion/inc.ndjson > /tmp/wasm.json
           diff -u /tmp/nat.json /tmp/wasm.json
+          ./bloodtrail --format html -b bench/corpus/01_pool_exhaustion/base.ndjson -i bench/corpus/01_pool_exhaustion/inc.ndjson --receipts-out /tmp/rel.json > /tmp/nat.html
+          node bin/bloodtrail-wasm show --receipts /tmp/rel.json -f html | cmp /tmp/nat.html -
 
           STAGE="dist/bloodtrail-${TAG}-wasm-portable"
           mkdir -p "${STAGE}/skills/bloodtrail/scripts"

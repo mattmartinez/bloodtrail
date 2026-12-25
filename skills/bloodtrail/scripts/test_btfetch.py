@@ -32,7 +32,7 @@ class MockLokiState:
         self.requests = []
         self.fail_code = 0
         self.count_override = None
-        self.streams_by_call = []
+        self.range_override = None
 
 
 def make_handler(state: MockLokiState):
@@ -53,10 +53,7 @@ def make_handler(state: MockLokiState):
 
             if parsed.path.endswith("/loki/api/v1/query"):
                 q = qs.get("query", [""])[0]
-                if state.count_override is not None:
-                    cnt = state.count_override(q)
-                else:
-                    cnt = 10
+                cnt = state.count_override(q) if state.count_override is not None else 10
                 body = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": [1, str(cnt)]}]}}
                 self._send_json(body)
                 return
@@ -64,15 +61,21 @@ def make_handler(state: MockLokiState):
             if parsed.path.endswith("/loki/api/v1/query_range"):
                 start_ns = int(qs.get("start", ["0"])[0])
                 end_ns = int(qs.get("end", ["0"])[0])
+                limit = int(qs.get("limit", ["5000"])[0])
                 query = qs.get("query", [""])[0]
-                is_inc = start_ns >= int(dt.datetime(2026, 12, 23, 13, 55, tzinfo=dt.timezone.utc).timestamp() * 1_000_000_000)
+                if state.range_override is not None:
+                    self._send_json(state.range_override(query, start_ns, end_ns, limit))
+                    return
+                inc_floor = int(dt.datetime(2026, 12, 23, 13, 50, tzinfo=dt.timezone.utc).timestamp() * 1_000_000_000)
+                is_inc = start_ns >= inc_floor
                 values = []
                 if 'service_name="payments"' in query:
                     if is_inc:
                         values = [
                             [str(start_ns + 10_000_000_000), '{"level":"info","msg":"processed ok"}'],
-                            [str(start_ns + 20_000_000_000), '{"level":"error","msg":"db pool exhausted"}'],
-                            [str(start_ns + 25_000_000_000), '{"level":"error","msg":"db pool exhausted"}'],
+                            [str(start_ns + 600_000_000_000), '{"level":"error","msg":"db pool exhausted"}'],
+                            [str(start_ns + 605_000_000_000), '{"level":"error","msg":"db pool exhausted"}'],
+                            [str(start_ns + 610_000_000_000), '{"level":"error","msg":"db pool exhausted"}'],
                         ]
                     else:
                         values = [
@@ -114,7 +117,7 @@ class BtFetchTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def test_grafana_proxy_fetches_equal_windows_and_never_leaks_token(self):
+    def test_grafana_proxy_fetches_contiguous_equal_windows_and_never_leaks_token(self):
         env = os.environ.copy()
         env["BLOODTRAIL_GRAFANA_URL"] = f"http://127.0.0.1:{self.port}"
         env["BLOODTRAIL_LOKI_UID"] = "loki-prod"
@@ -139,7 +142,7 @@ class BtFetchTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("db pool exhausted", proc.stdout)
-        self.assertIn("CHANGED FIRST", proc.stdout)
+        self.assertIn("changed first (in order):", proc.stdout)
 
         workdir = ""
         for ln in proc.stdout.splitlines():
@@ -152,12 +155,16 @@ class BtFetchTests(unittest.TestCase):
             self.assertNotIn("glsa_secret_test_token", meta_txt)
             meta = json.loads(meta_txt)
             self.assertEqual(meta["window_secs"], 1800)
+            self.assertEqual(meta["incident"]["start"], "2026-12-23T13:50:00Z")
+            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:20:00Z")
             self.assertEqual(len(meta["baselines"]), 2)
+            pre = [b for b in meta["baselines"] if b["label"] == "pre_alert"][0]
+            self.assertEqual(pre["end"], meta["incident"]["start"])
             with open(os.path.join(workdir, "receipts.json"), encoding="utf-8") as f:
                 receipts = json.loads(f.read())
             self.assertEqual(receipts["summary"]["baseline_count"], 2)
             self.assertEqual(receipts["groups"][0]["service"], "payments")
-            self.assertEqual(receipts["groups"][0]["inc_count"], 2)
+            self.assertEqual(receipts["groups"][0]["inc_count"], 3)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -166,7 +173,38 @@ class BtFetchTests(unittest.TestCase):
         auth_headers = [h.get("Authorization") for _, _, h in self.state.requests]
         self.assertTrue(all(a == "Bearer glsa_secret_test_token" for a in auth_headers))
 
+    def test_story_format_flag_emits_story_card(self):
+        env = os.environ.copy()
+        env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
+        bin_path = os.path.join(REPO_ROOT, "bloodtrail")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                BTFETCH_PATH,
+                "payments",
+                "--at",
+                "2026-12-23T14:05:00Z",
+                "--no-yesterday",
+                "--format",
+                "story",
+                "--bloodtrail-bin",
+                bin_path,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("CHANGED FIRST", proc.stdout)
+        self.assertIn("db pool exhausted", proc.stdout)
+        workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
+        shutil.rmtree(workdir, ignore_errors=True)
+
     def test_works_with_wasm_runner(self):
+        wasm_bin = os.path.join(REPO_ROOT, "bloodtrail.wasm")
+        main_src = os.path.join(REPO_ROOT, "main.blood")
+        if not os.path.isfile(wasm_bin) or os.path.getmtime(wasm_bin) < os.path.getmtime(main_src):
+            self.skipTest("bloodtrail.wasm is absent or older than main.blood")
         env = os.environ.copy()
         env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
         wasm_wrapper = os.path.join(REPO_ROOT, "bin", "bloodtrail-wasm")
@@ -187,6 +225,93 @@ class BtFetchTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("db pool exhausted", proc.stdout)
+        workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    def test_preserves_repeated_timestamps_and_page_boundaries(self):
+        mod = load_btfetch()
+        old_limit = mod.BATCH_LIMIT
+        mod.BATCH_LIMIT = 4
+        try:
+            t0 = 1_798_034_400_000_000_000
+            rows = [
+                (t0, "line-a"),
+                (t0, "line-a"),
+                (t0, "line-a"),
+                (t0 + 10, "boundary-1"),
+                (t0 + 10, "boundary-2"),
+                (t0 + 20, "tail"),
+            ]
+
+            def serve(query, start_ns, end_ns, limit):
+                picked = [[str(ts), msg] for ts, msg in rows if start_ns <= ts < end_ns][:limit]
+                return {
+                    "status": "success",
+                    "data": {
+                        "resultType": "streams",
+                        "result": [{"stream": {"service_name": "payments"}, "values": picked}] if picked else [],
+                    },
+                }
+
+            self.state.range_override = serve
+            got = mod.fetch_window_records(
+                f"http://127.0.0.1:{self.port}",
+                {"Accept": "application/json"},
+                ['{service_name="payments"}'],
+                t0,
+                t0 + 100,
+                "service_name",
+            )
+            self.assertEqual([r[1]["line"] for r in got], [m for _, m in rows])
+        finally:
+            mod.BATCH_LIMIT = old_limit
+
+    def test_steps_back_when_change_predates_window(self):
+        alert_s = int(dt.datetime(2026, 12, 23, 14, 5, tzinfo=dt.timezone.utc).timestamp())
+        onset_s = alert_s - 20 * 60
+        sec = 1_000_000_000
+        log = []
+        for t in range(alert_s - 86400 - 3600, alert_s + 1800, 10):
+            if abs(t - alert_s) > 5400 and abs(t - (alert_s - 86400)) > 5400:
+                continue
+            log.append((t * sec + 1, 'level=info msg="payment ok"'))
+            if t >= onset_s:
+                log.append((t * sec + 2, 'level=error msg="db pool exhausted"'))
+            if t == onset_s:
+                log.append((t * sec, 'level=warn msg="config reloaded, pool size 50 -> 5"'))
+
+        def serve(query, start_ns, end_ns, limit):
+            picked = [[str(ts), msg] for ts, msg in log if start_ns <= ts < end_ns][:limit]
+            return {
+                "status": "success",
+                "data": {
+                    "resultType": "streams",
+                    "result": [{"stream": {"service_name": "payments"}, "values": picked}] if picked else [],
+                },
+            }
+
+        self.state.range_override = serve
+        env = os.environ.copy()
+        env["LOKI_ADDR"] = f"http://127.0.0.1:{self.port}"
+        bin_path = os.path.join(REPO_ROOT, "bloodtrail")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                BTFETCH_PATH,
+                "payments",
+                "--at",
+                "2026-12-23T14:05:00Z",
+                "--skip-count-check",
+                "--bloodtrail-bin",
+                bin_path,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("looking further back", proc.stderr)
+        self.assertIn("config reloaded", proc.stdout)
         workdir = [ln.split("=", 1)[1] for ln in proc.stdout.splitlines() if ln.startswith("workdir=")][0]
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -218,11 +343,11 @@ class BtFetchTests(unittest.TestCase):
                 meta = json.loads(f.read())
             self.assertEqual(meta["window_secs"], 900)
             self.assertTrue(meta["partial_window"])
-            self.assertEqual(meta["incident"]["start"], "2026-12-23T14:02:00Z")
-            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:17:00Z")
+            self.assertEqual(meta["incident"]["start"], "2026-12-23T13:57:30Z")
+            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:12:30Z")
             yday = [b for b in meta["baselines"] if b["label"] == "yesterday"][0]
-            self.assertEqual(yday["start"], "2026-12-22T14:02:00Z")
-            self.assertEqual(yday["end"], "2026-12-22T14:17:00Z")
+            self.assertEqual(yday["start"], "2026-12-22T13:57:30Z")
+            self.assertEqual(yday["end"], "2026-12-22T14:12:30Z")
             with open(os.path.join(workdir, "receipts.json"), encoding="utf-8") as f:
                 receipts = json.loads(f.read())
             self.assertEqual(receipts["summary"]["status"], "partial_window")
@@ -256,8 +381,8 @@ class BtFetchTests(unittest.TestCase):
             with open(os.path.join(workdir, "meta.json"), encoding="utf-8") as f:
                 meta = json.loads(f.read())
             self.assertEqual(meta["window_secs"], 300)
-            self.assertEqual(meta["incident"]["start"], "2026-12-23T14:04:00Z")
-            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:09:00Z")
+            self.assertEqual(meta["incident"]["start"], "2026-12-23T14:02:30Z")
+            self.assertEqual(meta["incident"]["end"], "2026-12-23T14:07:30Z")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

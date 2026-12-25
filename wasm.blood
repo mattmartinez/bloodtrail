@@ -25,6 +25,7 @@ pub struct WasmResponse {
     pub exit_code: u8,
     pub stdout: str,
     pub stderr: str,
+    pub files: Vec<WasmFile> = [],
 }
 
 priv fn parent_dir(path: str) -> str {
@@ -37,6 +38,36 @@ priv fn parent_dir(path: str) -> str {
     match last_slash {
         .Some(pos) => if pos == 0u64 { "/" } else { path[0u64..pos].clone() }
         .None => ""
+    }
+}
+
+priv fn collect_wasm_out_files(args: [str]) -> Vec<WasmFile> needs { std.sys.Fs } {
+    let out: Vec<WasmFile> = []
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if (a == "--receipts-out" || a == "-o") && i + 1u64 < args.len() {
+            let p = args[i + 1u64]
+            let txt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if txt is .Some(content) {
+                out.push(WasmFile { path: p.clone(), content: content })
+            }
+        }
+    }
+    out
+}
+
+priv fn ensure_wasm_out_dirs(args: [str]) needs { std.sys.Fs } {
+    for i in 0u64..args.len() {
+        let a = args[i]
+        if (a == "--receipts-out" || a == "-o") && i + 1u64 < args.len() {
+            let pdir = parent_dir(args[i + 1u64])
+            if !pdir.is_empty() && pdir != "/" {
+                let _ = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
     }
 }
 
@@ -84,14 +115,16 @@ priv fn exec_wasm_request(req_bytes: [u8]) -> str {
         if !write_err.is_empty() {
             WasmResponse { exit_code: 1u8, stdout: "", stderr: write_err }
         } else {
+            ensure_wasm_out_dirs(req.args.view_of())
             let rc = run_cli(req.args.view_of())
+            let out_files = collect_wasm_out_files(req.args.view_of())
             let out_s = try { std.sys.Stdio.Capture.stdout_text()? } catch {
                 std.Malformed { .. } => "bloodtrail: non-UTF8 stdout\n"
             }
             let err_s = try { std.sys.Stdio.Capture.stderr_text()? } catch {
                 std.Malformed { .. } => "bloodtrail: non-UTF8 stderr\n"
             }
-            WasmResponse { exit_code: rc, stdout: out_s, stderr: err_s }
+            WasmResponse { exit_code: rc, stdout: out_s, stderr: err_s, files: out_files }
         }
     }
     std.json.encode(resp)

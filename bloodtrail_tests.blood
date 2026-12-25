@@ -441,6 +441,8 @@ test "story header keeps ellipsis and spacing intact for long service names" {
 """
     let inc = """
 {"ts":"2026-12-23T14:00:00Z","service":"emailservice","level":"error","msg":"A request to send order confirmation failed unexpectedly"}
+{"ts":"2026-12-23T14:00:01Z","service":"emailservice","level":"error","msg":"A request to send order confirmation failed unexpectedly"}
+{"ts":"2026-12-23T14:00:02Z","service":"emailservice","level":"error","msg":"A request to send order confirmation failed unexpectedly"}
 """
     let rep = run_diff(
         [parse_ndjson_content("b.ndjson", base)],
@@ -450,7 +452,7 @@ test "story header keeps ellipsis and spacing intact for long service names" {
     let card = render_story_report(rep, false)
     assert card.contains("INCIDENT       i.ndjson")
     assert card.contains("CHANGED FIRST  emailservice: A request to send order confirmation failed unexpectedly")
-    assert card.contains("LOUDEST        emailservice, 1x A request to send order confirmation failed unexpectedly")
+    assert card.contains("LOUDEST        emailservice, 3x A request to send order confirmation failed unexpectedly")
 }
 
 test "newest-first logs pair first and last lines with their timestamps" {
@@ -551,9 +553,9 @@ test "story keeps 2x errors visible, preserves changed first and row order, and 
 
     let inc33 = """
 {"ts":"2026-12-23T14:00:00Z","service":"api","level":"info","msg":"ok"}
-{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
-{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
-{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting batch worker"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting up batch worker"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting up batch worker"}
+{"ts":"2026-12-23T14:00:10Z","service":"payments","level":"info","msg":"starting up batch worker"}
 {"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
 {"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
 {"ts":"2026-12-23T14:00:14Z","service":"payments","level":"error","msg":"Exception: db write failed"}
@@ -565,7 +567,7 @@ test "story keeps 2x errors visible, preserves changed first and row order, and 
         DiffConfig {},
     )
     let card33 = render_story_report(rep33, false)
-    assert card33.contains("CHANGED FIRST  payments: starting batch worker")
+    assert card33.contains("CHANGED FIRST  payments: starting up batch worker")
     let lines33 = card33.lines()
     let row12: u64 = 0u64
     let row14: u64 = 0u64
@@ -674,7 +676,7 @@ test "top limit preserves earliest anomaly and reports cut count" {
 
 test "wasm bridge runs cli against virtual files with byte-identical output" {
     let base = "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n"
-    let inc = "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n"
+    let inc = "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n{\"ts\":\"2026-12-23T14:00:01Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n"
     let req = WasmRequest {
         args: ["--format", "story", "-b", "/tmp/w/base.ndjson", "-i", "/tmp/w/inc.ndjson"],
         files: [
@@ -923,4 +925,175 @@ test "keeps merged templates off cluster zero, collapses letter-only URL paths, 
     assert rep_fc.summary.earliest_changed_ids.len() == 2u64
     assert rep_fc.summary.earliest_changed_ids[0u64] == "N2"
     assert rep_fc.summary.earliest_changed_ids[1u64] == "N1"
+}
+
+test "HTML reports embed the same receipts as JSON without treating log text as markup" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("base.log", "2026-12-23T13:00:00Z INFO ready\n2026-12-23T13:01:00Z INFO ready\n")?
+        std.sys.write_text("incident.log", """
+2026-12-23T14:00:00Z INFO ready
+2026-12-23T14:01:00Z ERROR timeout </ScRiPt><script>bad()</script> café
+""")?
+        assert run_cli(["--format", "html", "-b", "base.log", "-i", "incident.log", "-o", "report.json", "--color=always"]) == 0u8
+        let html = std.sys.Stdio.Capture.stdout_text()?
+        assert html.starts_with("<!doctype html>")
+        assert html.ends_with("</html>\n")
+        assert html.contains("data:font/woff2;base64,")
+        assert html.contains("data:image/svg+xml;base64,")
+        assert !html.contains("<script src=")
+        assert !html.contains("<script>bad()")
+        assert !html.contains("\x1b[")
+        let tag = r#"<script id="receipts" type="application/json">"#
+        let start = (html.find(tag) ?? 0u64) + tag.len()
+        let end = html.find("</script>") ?? 0u64
+        assert start < end
+        let payload = html[start..end]
+        assert !payload.contains("<")
+        let json = std.sys.Fs.read_text("report.json")?
+        assert json.contains("</ScRiPt><script>bad()</script> café")
+        assert std.json.decode<DiffReport>(payload)? == std.json.decode<DiffReport>(json)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["show", "-r", "report.json", "-f", "html"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == html
+        assert run_cli(["show", "-r", "report.json", "N1", "-f", "html"]) == 2u8
+    }
+}
+
+test "HTML reports preserve incomplete coverage and exit status" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("b", "2026-12-23T13:00:00Z INFO ok\n")?
+        std.sys.write_text("i", "2026-12-23T14:00:00Z ERROR failed\n")?
+        assert run_cli(["-f", "html", "-b", "b", "-i", "i", "--partial-window", "-o", "partial.json"]) == 3u8
+        let html = std.sys.Stdio.Capture.stdout_text()?
+        assert html.contains(r#""status":"partial_window""#)
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["show", "--receipts", "partial.json", "--format", "html"]) == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == html
+    }
+}
+
+test "digest format, receipts-out, show subcommand, and wasm output files work end to end" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let base_buf = std.bytes.Bytes.new()
+        let inc_buf = std.bytes.Bytes.new()
+        for i in 0u64..30u64 {
+            let sec = if i < 10u64 { "0$i" } else { "$i" }
+            base_buf.push_str("{\"ts\":\"2026-12-23T13:00:${sec}Z\",\"service\":\"payments\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+            inc_buf.push_str("{\"ts\":\"2026-12-23T14:00:${sec}Z\",\"service\":\"payments\",\"level\":\"info\",\"msg\":\"ok\"}\n")
+        }
+        inc_buf.push_str("{\"ts\":\"2026-12-23T14:00:18Z\",\"service\":\"payments\",\"level\":\"warn\",\"msg\":\"pool size 50 -> 5\"}\n")
+        for i in 20u64..28u64 {
+            inc_buf.push_str("{\"ts\":\"2026-12-23T14:00:${i}Z\",\"service\":\"payments\",\"level\":\"error\",\"msg\":\"db pool exhausted\"}\n")
+        }
+        std.sys.write_text("db.ndjson", base_buf.to_str()?)?
+        std.sys.write_text("di.ndjson", inc_buf.to_str()?)?
+
+        let rc = run_cli(["-f", "digest", "--receipts-out", "out.json", "-b", "db.ndjson", "-i", "di.ndjson"])
+        assert rc == 0u8
+        let digest = std.sys.Stdio.Capture.stdout_text()?
+        assert digest.contains("changed first (in order):")
+        assert digest.contains("db pool exhausted")
+        assert digest.contains("pool size 50 -> 5")
+        assert digest.contains("bloodtrail show --receipts out.json <ID>")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["show", "--receipts", "out.json", "N1"]) == 0u8
+        let shown = std.sys.Stdio.Capture.stdout_text()?
+        let grp = std.json.decode<ReceiptGroup>(shown)?
+        assert grp.id == "N1"
+        assert grp.service == "payments"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["show", "--receipts", "out.json"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("changed first (in order):")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        assert run_cli(["show", "--receipts", "out.json", "NOPE"]) == 1u8
+        assert run_cli(["show", "-h"]) == 0u8
+        assert run_cli(["show"]) == 2u8
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+
+        // Weak single-line incident reports no clear change.
+        std.sys.write_text("weak_i.ndjson", "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"payments\",\"level\":\"info\",\"msg\":\"ok\"}\n{\"ts\":\"2026-12-23T14:00:10Z\",\"service\":\"payments\",\"level\":\"info\",\"msg\":\"one stray line\"}\n")?
+        assert run_cli(["-f", "digest", "-b", "db.ndjson", "-i", "weak_i.ndjson"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("no clear change")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Timeless files report no_timestamps and exit 3 unless durations are passed.
+        std.sys.write_text("nt_b.log", "[INFO] plugin/log: ok\n")?
+        std.sys.write_text("nt_i.log", "[ERROR] plugin/errors: failed to dial\n[ERROR] plugin/errors: failed to dial\n[ERROR] plugin/errors: failed to dial\n")?
+        assert run_cli(["-f", "digest", "-b", "nt_b.log", "-i", "nt_i.log"]) == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("status no_timestamps")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["-f", "digest", "--baseline-secs", "60", "--incident-secs", "60", "-b", "nt_b.log", "-i", "nt_i.log"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("status ok")
+        std.sys.Stdio.Capture.clear_stdout()
+    }
+
+    // WASM bridge returns --receipts-out files in WasmResponse.files.
+    let wreq = WasmRequest {
+        args: ["-f", "digest", "--receipts-out", "/tmp/out/r.json", "-b", "/b.ndjson", "-i", "/i.ndjson"],
+        files: [
+            WasmFile { path: "/b.ndjson", content: "{\"ts\":\"2026-12-23T13:00:00Z\",\"service\":\"api\",\"level\":\"info\",\"msg\":\"ok\"}\n" },
+            WasmFile { path: "/i.ndjson", content: "{\"ts\":\"2026-12-23T14:00:00Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n{\"ts\":\"2026-12-23T14:00:01Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n{\"ts\":\"2026-12-23T14:00:02Z\",\"service\":\"api\",\"level\":\"error\",\"msg\":\"boom\"}\n" },
+        ],
+        env: [],
+        is_tty: false,
+    }
+    let wbytes = std.bytes.of_str(std.json.encode(wreq))
+    let probe: Vec<u8> = [0u8]
+    let need = bloodtrail_wasm_exec(wbytes.view_of(), mut probe.view_of_mut())
+    assert need < 0i64
+    let buf: Vec<u8> = []
+    for _i in 0u64..((-need).to_u64()) { buf.push(0u8) }
+    assert bloodtrail_wasm_exec(wbytes.view_of(), mut buf.view_of_mut()) == -need
+    let wresp = std.json.decode<WasmResponse>(std.text.from_utf8_slice(buf.view_of())?)?
+    assert wresp.exit_code == 0u8
+    assert wresp.stdout.contains("changed first (in order):")
+    assert wresp.files.len() == 1u64
+    assert wresp.files[0u64].path == "/tmp/out/r.json"
+    assert wresp.files[0u64].content.contains("\"schema_version\":\"bloodtrail/v0.6\"")
+}
+
+test "parses OTLP multi-record JSON, replaces invalid UTF-8 bytes, and detects word flips and pod starts" {
+    let raw_bad: Vec<u8> = [111u8, 107u8, 32u8, 0xffu8, 0xfeu8, 32u8, 0xe2u8, 0x82u8, 97u8]
+    let clean = decode_utf8_lossy(raw_bad.view_of())
+    assert clean.starts_with("ok ")
+    assert clean.ends_with("a")
+
+    let otlp = """
+{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"payments"}},{"key":"k8s.pod.name","value":{"stringValue":"payments-1"}}]},"scopeLogs":[{"scope":{},"logRecords":[{"timeUnixNano":"1798034400000000000","severityNumber":9,"severityText":"INFO","body":{"stringValue":"ok"},"attributes":[]},{"timeUnixNano":"1798034405000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"pool refused"},"attributes":[{"key":"http.status_code","value":{"intValue":"500"}}]}]}]}]}
+"""
+    let parsed = parse_ndjson_content("otlp.jsonl", otlp)
+    assert parsed.records.len() == 2u64
+    assert parsed.records[0u64].service == "payments"
+    assert parsed.records[0u64].pod == "payments-1"
+    assert parsed.records[1u64].level == "error"
+    assert parsed.records[1u64].status_code == "500"
+
+    let b = std.bytes.Bytes.new()
+    let i = std.bytes.Bytes.new()
+    for n in 0u64..40u64 {
+        let sec = if n < 10u64 { "0$n" } else { "$n" }
+        b.push_str("{\"ts\":\"2026-12-23T13:00:${sec}Z\",\"service\":\"orders\",\"pod\":\"orders-a\",\"level\":\"info\",\"msg\":\"order placed id=$n\"}\n")
+        let word = if n >= 20u64 { "failed" } else { "placed" }
+        let pod = if n >= 20u64 { "orders-b" } else { "orders-a" }
+        i.push_str("{\"ts\":\"2026-12-23T14:00:${sec}Z\",\"service\":\"orders\",\"pod\":\"$pod\",\"level\":\"info\",\"msg\":\"order $word id=${n + 100u64}\"}\n")
+    }
+    let rep = run_diff(
+        [parse_ndjson_content("b.ndjson", b.to_str()?)],
+        parse_ndjson_content("i.ndjson", i.to_str()?),
+        DiffConfig {},
+    )
+    assert rep.summary.clear_change
+    assert rep.summary.shifted_groups == 1u64
+    let saw_shift = false
+    let saw_pod = false
+    for g in rep.groups {
+        if g.bucket == "shifted" && g.shift.contains("failed") && g.level == "error" { saw_shift = true }
+        if g.event == "pod_started" && g.template.contains("orders-b") { saw_pod = true }
+    }
+    assert saw_shift
+    assert saw_pod
 }

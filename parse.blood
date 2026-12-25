@@ -1,5 +1,10 @@
 namespace bloodtrail
 
+pub struct FieldValue {
+    pub key: str,
+    pub text: str,
+}
+
 pub struct LogRecord {
     pub line_no: u64,
     pub ts_ns: Option<i64>,
@@ -14,6 +19,7 @@ pub struct LogRecord {
     pub top_frame: str,
     pub message: str,
     pub raw_excerpt: str,
+    pub extras: Vec<FieldValue>,
 }
 
 pub struct ParsedLogFile {
@@ -58,6 +64,12 @@ pub fn normalize_level(raw: str) -> str {
     if low == "info" || low == "notice" || low == "5" || low == "6" {
         return "info"
     }
+    // Pino encodes levels as multiples of 10 (10=trace .. 60=fatal).
+    if low == "60" { return "fatal" }
+    if low == "50" { return "error" }
+    if low == "40" { return "warn" }
+    if low == "30" { return "info" }
+    if low == "10" || low == "20" { return "debug" }
     if low == "debug" || low == "trace" || low == "7" {
         return "debug"
     }
@@ -164,6 +176,40 @@ priv fn opt_obj_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor>
         }
     }
     .None
+}
+
+priv fn opt_array_field(obj: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<std.json.Cursor> = try {
+        obj.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    if got is .Some(c) {
+        let is_arr = try {
+            c.kind()? == std.json.Kind.Array
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_arr {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn nested_str(obj: std.json.Cursor, key: str, inner: [str]) -> str {
+    if opt_obj_field(obj, key) is .Some(o) {
+        return first_field_str(o, inner)
+    }
+    ""
+}
+
+priv fn mongo_level(s: str) -> str {
+    if s == "E" { return "error" }
+    if s == "F" { return "fatal" }
+    if s == "W" { return "warn" }
+    if s == "I" { return "info" }
+    ""
 }
 
 priv fn first_from_two(primary: std.json.Cursor, sub: Option<std.json.Cursor>, keys: [str]) -> str {
@@ -431,6 +477,120 @@ priv fn apply_inner_json_payload(mut f: JsonFields) {
     }
 }
 
+priv fn is_mapped_key(k: str) -> bool {
+    k == "ts" || k == "timestamp" || k == "time" || k == "@timestamp" || k == "timeUnixNano" ||
+        k == "__REALTIME_TIMESTAMP" || k == "eventTime" || k == "@t" || k == "start_time" ||
+        k == "StartUTC" || k == "time_iso8601" || k == "time_local" || k == "asctime" ||
+        k == "receiveTimestamp" || k == "observedTimeUnixNano" || k == "ingestionTime" ||
+        k == "level" || k == "severity" || k == "severityText" || k == "lvl" || k == "PRIORITY" ||
+        k == "detected_level" || k == "log.level" || k == "@l" || k == "levelname" || k == "loglevel" || k == "LogLevel" ||
+        k == "msg" || k == "message" || k == "body" || k == "line" || k == "MESSAGE" || k == "log" ||
+        k == "@m" || k == "@mt" || k == "textPayload" || k == "labels" || k == "attributes" || k == "resource" ||
+        k == "trace_id" || k == "traceId" || k == "traceID" || k == "request_id" || k == "req_id" ||
+        k == "requestID" || k == "reqId" || k == "span_id" || k == "spanId" || k == "insertId" || k == "eventId" ||
+        k == "pod" || k == "pod_name" || k == "hostname" || k == "host" || k == "instance" ||
+        k == "container_id" || k == "_HOSTNAME" || k == "stack" || k == "stacktrace" || k == "stack_trace" ||
+        k == "service" || k == "service_name" || k == "ServiceName" || k == "container_name" ||
+        k == "Application" || k == "logStreamName" || k == "SYSLOG_IDENTIFIER"
+}
+
+priv fn collect_extras(obj: std.json.Cursor, mut out: Vec<FieldValue>) {
+    let c = obj
+    let _ = try {
+        while c.next_field()? is .Some(f) {
+            if out.len() >= 24u64 { break }
+            let k = f.key_str()?
+            if k.starts_with("_") || is_mapped_key(k) { continue }
+            if cursor_to_string(f.value) is .Some(v) {
+                if !v.is_empty() && v.len() <= 80u64 {
+                    out.push(FieldValue { key: k, text: v })
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn resolve_json_service(c: std.json.Cursor, sub: Option<std.json.Cursor>, resource: Option<std.json.Cursor>) -> str {
+    let service = first_from_two(c, sub, ["service", "service_name", "service.name", "app", "container", "_SYSTEMD_UNIT", "component", "job", "eventSource"])
+    if service.is_empty() {
+        if resource is .Some(r) {
+            service = first_field_str(r, ["service.name", "service", "app"])
+            if service.is_empty() {
+                service = nested_str(r, "labels", ["container_name", "service_name", "function_name"])
+            }
+        }
+    }
+    if service.is_empty() { service = nested_str(c, "service", ["name"]) }
+    if service.is_empty() { service = nested_str(c, "kubernetes", ["container_name", "container"]) }
+    if service.is_empty() {
+        service = first_field_str(c, ["ServiceName", "container_name", "Application", "name", "logStreamName", "upstream_cluster", "logger_name", "SourceContext", "SYSLOG_IDENTIFIER"])
+    }
+    if service.is_empty() { "unknown" } else { service }
+}
+
+priv fn resolve_json_level(c: std.json.Cursor, sub: Option<std.json.Cursor>) -> str {
+    let level_raw = first_from_two(c, sub, ["level", "severity", "severityText", "lvl", "PRIORITY", "detected_level", "log.level", "@l", "levelname", "loglevel", "LogLevel"])
+    if level_raw.is_empty() { level_raw = nested_str(c, "log", ["level"]) }
+    if level_raw.is_empty() && opt_obj_field(c, "t") is .Some(_) {
+        level_raw = mongo_level(first_field_str(c, ["s"]))
+    }
+    level_raw
+}
+
+priv fn resolve_json_pod(c: std.json.Cursor, sub: Option<std.json.Cursor>, resource: Option<std.json.Cursor>) -> str {
+    let pod = first_from_two(c, sub, ["pod", "k8s.pod.name", "pod_name", "host", "hostname", "_HOSTNAME", "instance"])
+    if pod.is_empty() { pod = nested_str(c, "kubernetes", ["pod_name", "pod"]) }
+    if pod.is_empty() {
+        if resource is .Some(r) { pod = nested_str(r, "labels", ["pod_name"]) }
+    }
+    pod
+}
+
+priv fn apply_access_or_structlog_msg(c: std.json.Cursor, sub: Option<std.json.Cursor>, mut f: JsonFields) {
+    if f.raw_msg.is_empty() { f.raw_msg = nested_str(c, "jsonPayload", ["message", "msg", "event"]) }
+    if f.raw_msg.is_empty() && f.event.contains(" ") {
+        f.raw_msg = f.event.clone()
+        f.event = ""
+    }
+    let method = first_from_two(c, sub, ["method", "RequestMethod", "request_method", "http.method", "httpMethod"])
+    let url = first_from_two(c, sub, ["path", "RequestPath", "uri", "request_uri", "url", "http.target"])
+    if f.raw_msg.is_empty() && !method.is_empty() && !url.is_empty() {
+        let cut = url.find("?") catch { std.NotFound { .. } => url.len() }
+        f.raw_msg = "$method ${url[0u64..cut]}"
+        f.raw_path = ""
+        if (f.level_raw.is_empty() || f.level == "info") && f.status_code.starts_with("5") && f.status_code.len() == 3u64 {
+            f.level = "error"
+            f.level_raw = "error"
+        }
+    }
+}
+
+priv fn apply_inner_text_header(mut f: JsonFields, mut service: str, mut extras: Vec<FieldValue>) {
+    let inner_line = f.raw_msg.trim()
+    if inner_line.is_empty() || inner_line.starts_with("{") || inner_line.contains("\n") {
+        return
+    }
+    let h = read_header(inner_line)
+    if !h.matched && h.level.is_empty() { return }
+    f.raw_msg = h.msg.clone()
+    if f.level_raw.is_empty() && !h.level.is_empty() {
+        f.level = h.level.clone()
+        f.level_raw = h.level.clone()
+    }
+    if service == "unknown" && !h.service.is_empty() { service = h.service.clone() }
+    if f.status_code.is_empty() { f.status_code = h.status.clone() }
+    if f.ts_ns is .None && h.ts_ns is .Some(_) {
+        f.ts_ns = h.ts_ns
+        f.ts_str = format_ts_opt(h.ts_ns, "")
+    }
+    for e in h.extras {
+        if extras.len() < 32u64 { extras.push(e.clone()) }
+    }
+}
+
 priv fn parse_json_line(line: str, line_no: u64) -> Option<ParsedJsonEntry> {
     let trimmed = line.trim()
     if !trimmed.starts_with("{") {
@@ -458,20 +618,13 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<ParsedJsonEntry> {
         resource
     }
 
-    let ts_raw = first_from_two(c, sub, ["ts", "timestamp", "time", "@timestamp", "timeUnixNano", "__REALTIME_TIMESTAMP", "eventTime"])
-    let ts_ns = parse_ts_str(ts_raw)
-    let service = first_from_two(c, sub, ["service", "service_name", "service.name", "app", "container", "_SYSTEMD_UNIT", "component", "job", "eventSource"])
-    if service.is_empty() {
-        if resource is .Some(r) {
-            service = first_field_str(r, ["service.name", "service", "app"])
-        }
-    }
-    if service.is_empty() {
-        service = "unknown"
-    }
+    let ts_raw = first_from_two(c, sub, ["ts", "timestamp", "time", "@timestamp", "timeUnixNano", "__REALTIME_TIMESTAMP", "eventTime", "@t", "start_time", "StartUTC", "time_iso8601", "time_local", "asctime", "receiveTimestamp", "observedTimeUnixNano"])
+    if ts_raw.is_empty() { ts_raw = nested_str(c, "t", ["$$date"]) }
+    let ts_ns = any_time(ts_raw)
+    let service = resolve_json_service(c, sub, resource)
+    let level_raw = resolve_json_level(c, sub)
+    let pod = resolve_json_pod(c, sub, resource)
 
-    let level_raw = first_from_two(c, sub, ["level", "severity", "severityText", "lvl", "PRIORITY"])
-    let pod = first_from_two(c, sub, ["pod", "k8s.pod.name", "host", "hostname", "_HOSTNAME", "instance"])
     let f = JsonFields {
         ts_ns: ts_ns,
         ts_str: format_ts_opt(ts_ns, ts_raw),
@@ -480,14 +633,24 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<ParsedJsonEntry> {
         event: first_from_two(c, sub, ["event", "reason", "logger", "op", "operation", "route", "eventName"]),
         raw_path: first_from_two(c, sub, ["path"]),
         error_type: first_from_two(c, sub, ["error_type", "exception", "exception.type", "err_code", "code", "errorCode"]),
-        status_code: first_from_two(c, sub, ["status_code", "status", "http.status_code", "http_status"]),
+        status_code: first_from_two(c, sub, ["status_code", "status", "http.status_code", "http_status", "response_code", "DownstreamStatus", "OriginStatus", "statusCode", "http.response.status_code", "elb_status_code"]),
         trace_id: first_from_two(c, sub, ["trace_id", "traceId", "traceID", "request_id", "req_id", "requestID"]),
         stack: first_from_two(c, sub, ["stack", "stacktrace", "stack_trace", "exception.stacktrace"]),
-        raw_msg: first_raw_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "error", "err", "errorMessage"]),
+        raw_msg: first_raw_from_two(c, sub, ["msg", "message", "body", "line", "MESSAGE", "log", "@m", "@mt", "textPayload", "error", "err", "errorMessage"]),
+    }
+    apply_access_or_structlog_msg(c, sub, mut f)
+
+    let extras: Vec<FieldValue> = []
+    collect_extras(c, mut extras)
+    if sub is .Some(sc) { collect_extras(sc, mut extras) }
+    if f.raw_msg.trim().starts_with("{") {
+        let ib = std.bytes.of_str(f.raw_msg.trim())
+        collect_extras(std.json.Cursor.new(ib.view_of()), mut extras)
     }
 
-    // Loki wraps JSON log payloads inside a string "line" field.
+    // Loki wraps JSON or plain-text log payloads inside a string "line" field.
     apply_inner_json_payload(mut f)
+    apply_inner_text_header(mut f, mut service, mut extras)
 
     let eff_msg = synthesize_fallback_msg(FallbackMsgParts {
         msg: f.raw_msg.clone(),
@@ -525,14 +688,209 @@ priv fn parse_json_line(line: str, line_no: u64) -> Option<ParsedJsonEntry> {
             top_frame: top_frame,
             message: summary_msg,
             raw_excerpt: truncate_str(trimmed, 240u64),
+            extras: extras,
         },
         raw_msg: f.raw_msg,
         unrecognized: unrecognized,
     })
 }
 
-priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
-    let trimmed = line.trim()
+priv fn otlp_any_value(val: std.json.Cursor) -> str {
+    let is_obj = try { val.kind()? == std.json.Kind.Object } catch { std.json.Bad { .. } => false }
+    if is_obj {
+        let s = first_field_raw(val, ["stringValue", "intValue", "doubleValue", "boolValue"])
+        if !s.is_empty() { return s }
+    }
+    cursor_to_string(val) ?? ""
+}
+
+priv fn otlp_severity(sev_text: str, sev_num: str) -> str {
+    if !sev_text.is_empty() { return normalize_level(sev_text) }
+    let n = try { std.num.parse_u64(sev_num)? } catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+    if n >= 21u64 { return "fatal" }
+    if n >= 17u64 { return "error" }
+    if n >= 13u64 { return "warn" }
+    if n >= 9u64 { return "info" }
+    if n >= 1u64 { return "debug" }
+    ""
+}
+
+priv fn otlp_read_attrs(obj: std.json.Cursor) -> Vec<FieldValue> {
+    let out: Vec<FieldValue> = []
+    let .Some(arr) = opt_array_field(obj, "attributes") else { return out }
+    let a = arr
+    let _ = try {
+        while a.next_elem()? is .Some(item) {
+            let k = first_field_str(item, ["key"])
+            if k.is_empty() { continue }
+            let got: Option<std.json.Cursor> = item.get_field("value")?
+            if got is .Some(vc) {
+                let v = otlp_any_value(vc)
+                if !v.is_empty() && v.len() <= 240u64 {
+                    out.push(FieldValue { key: k, text: v })
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv struct OtlpAttrs {
+    pub svc: str,
+    pub pod: str,
+    pub err_type: str,
+    pub status: str,
+    pub stack: str,
+    pub extras: Vec<FieldValue>,
+}
+
+priv fn collect_otlp_record_attrs(rec_c: std.json.Cursor, res_svc: str, res_pod: str) -> OtlpAttrs {
+    let out = OtlpAttrs { svc: res_svc.clone(), pod: res_pod.clone(), err_type: "", status: "", stack: "", extras: [] }
+    for fv in otlp_read_attrs(rec_c) {
+        if fv.key == "service.name" && out.svc.is_empty() { out.svc = fv.text.clone(); continue }
+        if fv.key == "k8s.pod.name" && out.pod.is_empty() { out.pod = fv.text.clone(); continue }
+        if fv.key == "exception.type" && out.err_type.is_empty() { out.err_type = fv.text.clone(); continue }
+        if (fv.key == "http.status_code" || fv.key == "http.response.status_code") && out.status.is_empty() {
+            out.status = fv.text.clone()
+        }
+        if fv.key == "exception.stacktrace" && out.stack.is_empty() { out.stack = fv.text.clone(); continue }
+        if out.extras.len() < 24u64 && fv.text.len() <= 80u64 { out.extras.push(fv.clone()) }
+    }
+    out
+}
+
+priv fn parse_otlp_log_record(
+    rec_c: std.json.Cursor,
+    res_svc: str,
+    res_pod: str,
+    line_no: u64,
+    excerpt: str,
+) -> Option<LogRecord> {
+    let ts_raw = first_field_str(rec_c, ["timeUnixNano", "observedTimeUnixNano"])
+    let ts_ns = any_time(ts_raw)
+    let sev = otlp_severity(first_field_str(rec_c, ["severityText"]), first_field_str(rec_c, ["severityNumber"]))
+    let body_raw = match (try { rec_c.get_field("body")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(bc) => otlp_any_value(bc)
+        .None => ""
+    }
+    let attrs = collect_otlp_record_attrs(rec_c, res_svc, res_pod)
+    if body_raw.trim().is_empty() && attrs.err_type.is_empty() { return .None }
+    let summary_msg = summarize_multiline_msg(body_raw)
+    let level = if sev.is_empty() { infer_level_from_msg(summary_msg, attrs.err_type) } else { sev }
+    let top_frame = if !attrs.stack.is_empty() {
+        extract_top_frame(attrs.stack)
+    } else if body_raw.contains("\n") {
+        extract_top_frame(body_raw)
+    } else {
+        ""
+    }
+    .Some(LogRecord {
+        line_no: line_no,
+        ts_ns: ts_ns,
+        ts_str: format_ts_opt(ts_ns, ts_raw),
+        service: if attrs.svc.is_empty() { "unknown" } else { attrs.svc },
+        level: level,
+        event: "",
+        error_type: attrs.err_type,
+        status_code: attrs.status,
+        pod: attrs.pod,
+        trace_id: first_field_str(rec_c, ["traceId"]),
+        top_frame: top_frame,
+        message: summary_msg,
+        raw_excerpt: excerpt.clone(),
+        extras: attrs.extras,
+    })
+}
+
+priv fn collect_otlp_resource(rl: std.json.Cursor, line_no: u64, excerpt: str, mut out: Vec<LogRecord>) {
+    let res_svc = ""
+    let res_pod = ""
+    if opt_obj_field(rl, "resource") is .Some(res) {
+        for fv in otlp_read_attrs(res) {
+            if fv.key == "service.name" { res_svc = fv.text.clone() }
+            if fv.key == "k8s.pod.name" { res_pod = fv.text.clone() }
+        }
+    }
+    let .Some(scopes) = opt_array_field(rl, "scopeLogs") else { return }
+    let sc = scopes
+    let _ = try {
+        while sc.next_elem()? is .Some(sl) {
+            if opt_array_field(sl, "logRecords") is .Some(lrs) {
+                let lr = lrs
+                while lr.next_elem()? is .Some(rec_c) {
+                    if parse_otlp_log_record(rec_c, res_svc, res_pod, line_no, excerpt) is .Some(r) {
+                        out.push(move r)
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn try_parse_otlp_line(trimmed: str, line_no: u64) -> Option<Vec<LogRecord>> {
+    if !trimmed.starts_with("{") || !trimmed.contains("\"resourceLogs\"") { return .None }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let .Some(rls) = opt_array_field(c, "resourceLogs") else { return .None }
+    let excerpt = truncate_str(trimmed, 240u64)
+    let out: Vec<LogRecord> = []
+    let r = rls
+    let _ = try {
+        while r.next_elem()? is .Some(rl) {
+            collect_otlp_resource(rl, line_no, excerpt, mut out)
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    .Some(out)
+}
+
+priv fn record_from_header(h: Header, trimmed: str, line_no: u64) -> LogRecord {
+    LogRecord {
+        line_no: line_no,
+        ts_ns: h.ts_ns,
+        ts_str: format_ts_opt(h.ts_ns, ""),
+        service: if h.service.is_empty() { "unknown" } else { h.service.clone() },
+        level: if h.level.is_empty() { infer_level_from_msg(h.msg, "") } else { h.level.clone() },
+        event: "",
+        error_type: "",
+        status_code: h.status.clone(),
+        pod: h.pod.clone(),
+        trace_id: "",
+        top_frame: h.frame.clone(),
+        message: h.msg.clone(),
+        raw_excerpt: truncate_str(trimmed, 240u64),
+        extras: h.extras.clone(),
+    }
+}
+
+priv fn try_parse_header_json_body(h: Header, line_no: u64) -> Option<LogRecord> {
+    if !h.msg.starts_with("{") { return .None }
+    let .Some(inner) = parse_json_line(h.msg, line_no) else { return .None }
+    if inner.unrecognized { return .None }
+    let r = inner.record
+    if r.ts_ns is .None { r.ts_ns = h.ts_ns; r.ts_str = format_ts_opt(h.ts_ns, "") }
+    if r.service == "unknown" && !h.service.is_empty() { r.service = h.service.clone() }
+    if r.pod.is_empty() { r.pod = h.pod.clone() }
+    .Some(r)
+}
+
+priv fn is_plain_level_token(low: str) -> bool {
+    low == "error" || low == "err" || low == "warn" || low == "warning" ||
+        low == "info" || low == "debug" || low == "fatal" || low == "panic"
+}
+
+priv fn parse_plain_fallback(trimmed: str, line_no: u64) -> LogRecord {
     let parts = trimmed.split(" ")
     let ts_ns: Option<i64> = .None
     let ts_str = ""
@@ -540,10 +898,8 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
     let level = "info"
     let start_idx: u64 = 0u64
 
-    if parts.len() > 0u64 {
-        let p0 = parts[0u64]
-        let parsed = parse_ts_str(p0)
-        if parsed is .Some(ns) {
+    if !parts.is_empty() {
+        if parse_ts_str(parts[0u64]) is .Some(ns) {
             ts_ns = .Some(ns)
             ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: ns })
             start_idx = 1u64
@@ -554,16 +910,14 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
     let level_seen = false
     while idx < parts.len() && idx < start_idx + 3u64 {
         let tok = parts[idx]
-        let low = std.text.ascii_lower_str(tok)
-        if !level_seen && (low == "error" || low == "err" || low == "warn" || low == "warning" || low == "info" || low == "debug" || low == "fatal" || low == "panic") {
+        if !level_seen && is_plain_level_token(std.text.ascii_lower_str(tok)) {
             level = normalize_level(tok)
             level_seen = true
             idx += 1u64
             continue
         }
         if service == "unknown" && tok.ends_with(":") && tok.len() > 1u64 {
-            let cut = tok.len() - 1u64
-            service = tok[0..cut].clone()
+            service = tok[0..(tok.len() - 1u64)].clone()
             idx += 1u64
             break
         }
@@ -571,11 +925,7 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
     }
 
     let msg_parts: Vec<str> = []
-    let i = idx
-    while i < parts.len() {
-        msg_parts.push(parts[i].clone())
-        i += 1u64
-    }
+    for i in idx..parts.len() { msg_parts.push(parts[i].clone()) }
     let msg = if msg_parts.is_empty() { trimmed.clone() } else { std.text.join(msg_parts, " ") }
 
     LogRecord {
@@ -592,7 +942,18 @@ priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
         top_frame: extract_top_frame(trimmed),
         message: msg,
         raw_excerpt: truncate_str(trimmed, 240u64),
+        extras: [],
     }
+}
+
+priv fn parse_plain_line(line: str, line_no: u64) -> LogRecord {
+    let trimmed = line.trim()
+    let h = read_header(trimmed)
+    if h.matched {
+        if try_parse_header_json_body(h, line_no) is .Some(r) { return r }
+        return record_from_header(h, trimmed, line_no)
+    }
+    parse_plain_fallback(trimmed, line_no)
 }
 
 priv fn within_continuation_window(a: Option<i64>, b: Option<i64>) -> bool {
@@ -672,6 +1033,68 @@ priv fn extend_ts_bounds(ts_ns: Option<i64>, mut min_ts: Option<i64>, mut max_ts
     }
 }
 
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+priv fn utf8_byte1_ok(b0: u8, b1: u8) -> bool {
+    if b0 == 0xe0u8 { return b1 >= 0xa0u8 && b1 <= 0xbfu8 }
+    if b0 == 0xedu8 { return b1 >= 0x80u8 && b1 <= 0x9fu8 }
+    if b0 == 0xf0u8 { return b1 >= 0x90u8 && b1 <= 0xbfu8 }
+    if b0 == 0xf4u8 { return b1 >= 0x80u8 && b1 <= 0x8fu8 }
+    is_utf8_cont(b1)
+}
+
+priv fn utf8_seq_len(raw: [u8], i: u64) -> u64 {
+    let n = raw.len()
+    let b0 = raw[i]
+    if b0 < 0x80u8 { return 1u64 }
+    if b0 >= 0xc2u8 && b0 <= 0xdfu8 {
+        return if i + 1u64 < n && is_utf8_cont(raw[i + 1u64]) { 2u64 } else { 0u64 }
+    }
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 {
+        return if i + 2u64 < n && utf8_byte1_ok(b0, raw[i + 1u64]) && is_utf8_cont(raw[i + 2u64]) { 3u64 } else { 0u64 }
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 {
+        let ok = i + 3u64 < n && utf8_byte1_ok(b0, raw[i + 1u64]) && is_utf8_cont(raw[i + 2u64]) && is_utf8_cont(raw[i + 3u64])
+        return if ok { 4u64 } else { 0u64 }
+    }
+    0u64
+}
+
+priv fn bad_utf8_step(raw: [u8], i: u64) -> u64 {
+    let n = raw.len()
+    let b0 = raw[i]
+    if b0 >= 0xe0u8 && b0 <= 0xefu8 && i + 1u64 < n && utf8_byte1_ok(b0, raw[i + 1u64]) {
+        return 2u64
+    }
+    if b0 >= 0xf0u8 && b0 <= 0xf4u8 && i + 1u64 < n && utf8_byte1_ok(b0, raw[i + 1u64]) {
+        return if i + 2u64 < n && is_utf8_cont(raw[i + 2u64]) { 3u64 } else { 2u64 }
+    }
+    1u64
+}
+
+// Replace malformed UTF-8 byte sequences with U+FFFD so one bad byte never rejects a log file.
+pub fn decode_utf8_lossy(raw: [u8]) -> str {
+    let fast: Option<str> = try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+    if fast is .Some(s) { return s }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let seq = utf8_seq_len(raw, i)
+        if seq > 0u64 {
+            out.push_bytes(raw[i..(i + seq)])
+            i += seq
+        } else {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += bad_utf8_step(raw, i)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 input\n" }
+}
+
 pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
     let records: Vec<LogRecord> = []
     let total_lines: u64 = 0u64
@@ -689,6 +1112,13 @@ pub fn parse_ndjson_content(path: str, content: str) -> ParsedLogFile {
             continuation_lines += 1u64
             let last_idx = records.len() - 1u64
             update_parent_frame(mut records[last_idx], trimmed)
+            continue
+        }
+        if try_parse_otlp_line(trimmed, total_lines) is .Some(otlp_recs) {
+            for r in move otlp_recs {
+                extend_ts_bounds(r.ts_ns, mut min_ts, mut max_ts)
+                records.push(move r)
+            }
             continue
         }
 

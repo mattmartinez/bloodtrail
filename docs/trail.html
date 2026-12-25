@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>Bloodtrail · Incident viewer</title>
+    <link rel="icon" href="bloodtrail.svg" />
+    <link rel="stylesheet" href="trail.css" />
+  </head>
+  <body>
+    <main>
+      <article id="viewer" aria-label="Bloodtrail incident viewer">
+        <header>
+          <h1><img src="bloodtrail.svg" alt="" />BLOODTRAIL</h1>
+          <div class="tools">
+            <span id="origin"></span>
+            <button id="reset" hidden></button>
+            <input type="file" accept=".json,application/json" id="file" hidden />
+            <button
+              id="open"
+              class="box"
+              title="Open a local Bloodtrail JSON report"
+              aria-label="Open receipts"
+            >
+              <svg viewBox="0 0 24 24">
+                <path d="M3 18V5a1 1 0 0 1 1-1h6l2 3h7a1 1 0 0 1 1 1v1M3 19l3-8h16l-3 8H3Z" />
+              </svg>
+              <span>Open receipts</span>
+            </button>
+            <button id="motion" class="icon" aria-label="Pause motion" title="Pause motion">
+              <svg viewBox="0 0 24 24">
+                <path class="pause" d="M6 4h4v16H6zm8 0h4v16h-4z" />
+                <path class="play" d="M6 3l14 9-14 9Z" />
+              </svg>
+            </button>
+          </div>
+        </header>
+        <p id="error" role="alert" hidden></p>
+        <div class="context">
+          <div class="when">
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 6v6l4 2" />
+            </svg>
+            <span id="date"></span><span id="window"></span>
+          </div>
+          <div id="stats"></div>
+        </div>
+        <p id="notice" role="status" hidden></p>
+        <div id="scene">
+          <canvas id="stream" aria-hidden="true"></canvas>
+          <canvas id="sparks" aria-hidden="true"></canvas>
+          <div id="markers" role="group" aria-label="Receipts in time order"></div>
+        </div>
+        <div id="rows" hidden role="group" aria-label="All receipts in time order"></div>
+        <div id="bar">
+          <div id="legend"></div>
+          <button id="mode" aria-controls="scene rows">
+            <svg class="list" viewBox="0 0 24 24">
+              <path d="M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1" />
+            </svg>
+            <svg class="wave" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5" /></svg>
+            <span>List view</span>
+          </button>
+        </div>
+        <section id="inspector" aria-label="Selected receipt">
+          <div id="detail">
+            <div id="headline" aria-live="polite">
+              <div class="identity">
+                <span id="receipt"></span><strong id="service"></strong><span id="kind"></span>
+              </div>
+              <p id="message"></p>
+            </div>
+            <div class="values">
+              <div>
+                <small>Baseline</small><span id="base"></span>
+                <div id="base-rate" class="rate" hidden></div>
+              </div>
+              <div>
+                <small>Incident</small><span id="incident"></span>
+                <div id="inc-rate" class="rate" hidden></div>
+              </div>
+              <div id="bins"></div>
+            </div>
+            <div class="arrows">
+              <button
+                class="box"
+                id="prev"
+                aria-label="Previous receipt"
+                title="Previous receipt (left arrow)"
+              >
+                <svg viewBox="0 0 24 24"><path d="m15 4-8 8 8 8" /></svg>
+              </button>
+              <button
+                class="box"
+                id="next"
+                aria-label="Next receipt"
+                title="Next receipt (right arrow)"
+              >
+                <svg viewBox="0 0 24 24"><path d="m9 4 8 8-8 8" /></svg>
+              </button>
+            </div>
+          </div>
+          <p id="caveat" hidden></p>
+          <div class="source">
+            <div class="where">
+              <svg viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h6" /></svg>
+              <span id="line"></span><span id="clock"></span>
+            </div>
+            <button id="expand" aria-controls="evidence" aria-expanded="false">
+              <span>View receipt</span><svg viewBox="0 0 24 24"><path d="m5 9 7 7 7-7" /></svg>
+            </button>
+          </div>
+          <section id="evidence" aria-label="Receipt details" hidden>
+            <div id="samples"></div>
+            <details>
+              <summary>Receipt JSON</summary>
+              <pre id="raw"></pre>
+            </details>
+          </section>
+        </section>
+        <noscript>Enable JavaScript to view a local receipt file.</noscript>
+      </article>
+    </main>
+    <script src="sample.js"></script>
+    <script src="flow.js"></script>
+    <script src="trail.js"></script>
+  </body>
+</html>

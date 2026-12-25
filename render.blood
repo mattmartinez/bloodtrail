@@ -1,5 +1,13 @@
 namespace bloodtrail
 
+pub fn render_html_report(receipts_json: str) -> str {
+    let out = HTML_PREFIX.clone()
+    // HTML parsers recognize closing script tags even in application/json blocks.
+    out.push(receipts_json.replace("<", r"\u003c"))
+    out.push(HTML_SUFFIX)
+    out
+}
+
 @derive(Copy)
 pub struct TextRenderOptions {
     pub timeline_order: bool = false,
@@ -52,14 +60,14 @@ priv fn beat_desc_color(level: str, bucket: str) -> str {
     let p = level_priority(level)
     if p >= 4u64 { return "1;31" }
     if p == 3u64 { return "31" }
-    if bucket == "quiet" || bucket == "surged" || p == 2u64 { return "33" }
+    if bucket == "quiet" || bucket == "surged" || bucket == "shifted" || p == 2u64 { return "33" }
     ""
 }
 
 priv fn beat_count_color(level: str, bucket: str) -> str {
     let p = level_priority(level)
     if p >= 3u64 { return "1;31" }
-    if bucket == "surged" || p == 2u64 { return "1;33" }
+    if bucket == "surged" || bucket == "shifted" || p == 2u64 { return "1;33" }
     "1"
 }
 
@@ -73,7 +81,7 @@ priv fn table_level_color(level: str) -> str {
 
 priv fn table_bucket_color(bucket: str) -> str {
     if bucket == "new" { return "36" }
-    if bucket == "surged" || bucket == "quiet" || bucket == "mixed" { return "33" }
+    if bucket == "surged" || bucket == "quiet" || bucket == "shifted" || bucket == "mixed" { return "33" }
     if bucket == "stable" { return "2" }
     ""
 }
@@ -302,12 +310,16 @@ priv fn can_fold_into_beat(beat: StoryBeat, g: ReceiptGroup, g_ns: Option<i64>) 
     false
 }
 
-priv fn cmp_beats_by_importance(a: StoryBeat, b: StoryBeat) -> Ordering {
-    if a.max_score > b.max_score { return Ordering.Less }
-    if a.max_score < b.max_score { return Ordering.Greater }
-    if a.lead.inc_count > b.lead.inc_count { return Ordering.Less }
-    if a.lead.inc_count < b.lead.inc_count { return Ordering.Greater }
+priv fn cmp_score_desc(a_score: f64, a_count: u64, b_score: f64, b_count: u64) -> Ordering {
+    if a_score > b_score { return Ordering.Less }
+    if a_score < b_score { return Ordering.Greater }
+    if a_count > b_count { return Ordering.Less }
+    if a_count < b_count { return Ordering.Greater }
     Ordering.Equal
+}
+
+priv fn cmp_beats_by_importance(a: StoryBeat, b: StoryBeat) -> Ordering {
+    cmp_score_desc(a.max_score, a.lead.inc_count, b.max_score, b.lead.inc_count)
 }
 
 priv fn cmp_beats_by_time(a: StoryBeat, b: StoryBeat) -> Ordering {
@@ -369,6 +381,14 @@ priv fn format_beat_desc(b: StoryBeat, windows_differ: bool, max_len: u64) -> st
     }
     if g.bucket == "surged" {
         let suffix = " (${fmt_delta_pair(g, windows_differ)})"
+        if suffix.len() + 6u64 >= max_len {
+            return trunc_line("${g.template}$suffix", max_len)
+        }
+        let body = trunc_smart(g.template, max_len - suffix.len())
+        return "$body$suffix"
+    }
+    if g.bucket == "shifted" && !g.shift.is_empty() {
+        let suffix = " [${g.shift}]"
         if suffix.len() + 6u64 >= max_len {
             return trunc_line("${g.template}$suffix", max_len)
         }
@@ -503,6 +523,7 @@ priv fn status_label(st: DiffStatus) -> str {
         DiffStatus.no_data => "no_data"
         DiffStatus.unrecognized_format => "unrecognized_format"
         DiffStatus.partial_window => "partial_window"
+        DiffStatus.no_timestamps => "no_timestamps"
     }
 }
 
@@ -777,6 +798,15 @@ priv fn push_story_footer(
     out.push_str("${paint("NOT CHECKED      deploys, metrics, traces", "2", color)}\n")
 }
 
+priv fn pick_first_story_group(rep: DiffReport, chrono: [ReceiptGroup]) -> ReceiptGroup {
+    if !rep.summary.first_changed_id.is_empty() {
+        for g in chrono {
+            if g.id == rep.summary.first_changed_id { return g.clone() }
+        }
+    }
+    chrono[0u64].clone()
+}
+
 pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let out = std.bytes.Bytes.new()
     let (inc_hdr, windows_differ) = format_incident_header(rep, color)
@@ -804,7 +834,13 @@ pub fn render_story_report(rep: DiffReport, color: bool) -> str {
     let opts = StoryFormatOpts { windows_differ: windows_differ, color: color }
     let beats = build_story_beats(chrono.view_of())
     let loudest = pick_loudest_group(anomalies.view_of())
-    push_story_headline(mut out, chrono[0u64], loudest, opts)
+    if rep.summary.clear_change {
+        let first_lead = pick_first_story_group(rep, chrono.view_of())
+        push_story_headline(mut out, first_lead, loudest, opts)
+    } else {
+        out.push_str("${paint("CHANGED FIRST", "1;36", color)}  ${paint("none (no clear change)", "2", color)}\n")
+        out.push_str("${paint("LOUDEST", "1;36", color)}        ${paint("none (below evidence threshold)", "2", color)}\n\n")
+    }
 
     let visible = select_visible_beats(beats.view_of())
     let win_start = parse_ts_str(rep.summary.incident_start_ts)
@@ -843,6 +879,41 @@ priv fn push_empty_text_body(mut out: std.bytes.Bytes, s: DiffSummary) {
     }
 }
 
+priv fn push_text_group_row(mut out: std.bytes.Bytes, g: ReceiptGroup, color: bool) {
+    let ts_col = if g.event_ts.is_empty() { "absent" } else { short_ts(g.event_ts) }
+    let line_col = if g.event_line > 0u64 { "${g.event_line}" } else { "-" }
+    let cnt_col = "${fmt_base_counts(g)}->${g.inc_count}"
+    let rat_col = fmt_ratio(g.rate_ratio)
+    let tmpl = trunc_smart(g.template, 78u64)
+    let id_s = paint(pad_right(g.id, 4u64), "1", color)
+    let bkt_s = paint(pad_right(g.bucket, 6u64), table_bucket_color(g.bucket), color)
+    let ts_s = paint(pad_right(ts_col, 20u64), if ts_col == "absent" { "33" } else { "36" }, color)
+    let line_s = paint(pad_right(line_col, 6u64), "2", color)
+    let svc_s = paint(pad_right(g.service, 20u64), "1", color)
+    let lvl_s = paint(pad_right(g.level, 5u64), table_level_color(g.level), color)
+    let cnt_s = paint(pad_right(cnt_col, 11u64), "1", color)
+    let rat_code = if g.rate_ratio is .None {
+        "36"
+    } else if g.bucket == "surged" || g.bucket == "quiet" {
+        "33"
+    } else {
+        "2"
+    }
+    let rat_s = paint(pad_right(rat_col, 7u64), rat_code, color)
+    let tmpl_code = if g.bucket == "stable" { "2" } else { beat_desc_color(g.level, g.bucket) }
+    let tmpl_s = paint(tmpl, tmpl_code, color)
+    out.push_str("$id_s $bkt_s $ts_s $line_s $svc_s $lvl_s $cnt_s $rat_s $tmpl_s\n")
+    if !g.shift.is_empty() {
+        out.push_str("     ${paint("shift: ${g.shift}", "33", color)}\n")
+    }
+    if !g.failing_lines_share.is_empty() {
+        out.push_str("     ${paint("failing lines share: ${g.failing_lines_share}", "33", color)}\n")
+    }
+    if !g.silence_caveat.is_empty() {
+        out.push_str("     ${paint("caveat: ${g.silence_caveat}", "33", color)}\n")
+    }
+}
+
 pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     let timeline_order = opts.timeline_order
     let color = opts.color
@@ -867,12 +938,13 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     let new_s = paint("new=${s.new_groups}", "36", color)
     let surged_s = paint("surged=${s.surged_groups}", "33", color)
     let quiet_s = paint("quiet=${s.quiet_groups}", "33", color)
+    let shifted_s = if s.shifted_groups > 0u64 { ", ${paint("shifted=${s.shifted_groups}", "33", color)}" } else { "" }
     let stable_s = paint("stable=${s.stable_groups}", "2", color)
     let mixed_s = if s.mixed_groups > 0u64 { ", ${paint("mixed=${s.mixed_groups}", "33", color)}" } else { "" }
     out.push_str("$title baseline=$base_lines lines, incident=$inc_lines lines$inc_win\n")
     push_status_banner(mut out, s, color)
     let cut_s = if s.omitted_by_top > 0u64 { " | cut_by_top=${s.omitted_by_top}" } else { "" }
-    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s$mixed_s, $stable_s) | sort=$order_label$cut_s\n")
+    out.push_str("clusters=${s.total_clusters} ($new_s, $surged_s, $quiet_s$shifted_s$mixed_s, $stable_s) | sort=$order_label$cut_s\n")
     push_text_service_caveats(mut out, rep.service_volumes.view_of(), color)
 
     if rep.groups.is_empty() {
@@ -886,37 +958,152 @@ pub fn render_text_report(rep: DiffReport, opts: TextRenderOptions) -> str {
     out.push_str("${paint("------------------------------------------------------------------------------------------------------------", "2", color)}\n")
 
     for g in rep.groups {
-        let ts_col = if g.event_ts.is_empty() { "absent" } else { short_ts(g.event_ts) }
-        let line_col = if g.event_line > 0u64 { "${g.event_line}" } else { "-" }
-        let cnt_col = "${fmt_base_counts(g)}->${g.inc_count}"
-        let rat_col = fmt_ratio(g.rate_ratio)
-        let tmpl = trunc_smart(g.template, 78u64)
-        let id_s = paint(pad_right(g.id, 4u64), "1", color)
-        let bkt_s = paint(pad_right(g.bucket, 6u64), table_bucket_color(g.bucket), color)
-        let ts_s = paint(pad_right(ts_col, 20u64), if ts_col == "absent" { "33" } else { "36" }, color)
-        let line_s = paint(pad_right(line_col, 6u64), "2", color)
-        let svc_s = paint(pad_right(g.service, 20u64), "1", color)
-        let lvl_s = paint(pad_right(g.level, 5u64), table_level_color(g.level), color)
-        let cnt_s = paint(pad_right(cnt_col, 11u64), "1", color)
-        let rat_code = if g.rate_ratio is .None {
-            "36"
-        } else if g.bucket == "surged" || g.bucket == "quiet" {
-            "33"
-        } else {
-            "2"
-        }
-        let rat_s = paint(pad_right(rat_col, 7u64), rat_code, color)
-        let tmpl_code = if g.bucket == "stable" {
-            "2"
-        } else {
-            beat_desc_color(g.level, g.bucket)
-        }
-        let tmpl_s = paint(tmpl, tmpl_code, color)
-        out.push_str("$id_s $bkt_s $ts_s $line_s $svc_s $lvl_s $cnt_s $rat_s $tmpl_s\n")
-        if !g.silence_caveat.is_empty() {
-            out.push_str("     ${paint("caveat: ${g.silence_caveat}", "33", color)}\n")
-        }
+        push_text_group_row(mut out, g, color)
     }
 
+    try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+}
+
+priv fn digest_clock(ts: str) -> str {
+    if ts.len() >= 19u64 { return ts[11u64..19u64].clone() }
+    ts.clone()
+}
+
+priv fn push_digest_group(mut out: std.bytes.Bytes, g: ReceiptGroup) {
+    let ts_src = if g.onset_ts.is_empty() { g.event_ts } else { g.onset_ts }
+    let line_no = if g.event_line > 0u64 {
+        g.event_line
+    } else if !g.sample_lines.is_empty() {
+        g.sample_lines[0u64].line_no
+    } else {
+        0u64
+    }
+    let parts: Vec<str> = [g.id.clone(), g.bucket.clone(), g.service.clone(), g.level.clone(), "${g.base_count} -> ${g.inc_count} lines"]
+    if !ts_src.is_empty() { parts.push("since ${digest_clock(ts_src)}") }
+    if line_no > 0u64 { parts.push("line $line_no") }
+    out.push_str("${std.text.join(parts, "  ")}\n")
+    let body = trunc_line(g.template, 150u64)
+    let status_note = if g.status_code.is_empty() { "" } else { "  (status ${g.status_code})" }
+    out.push_str("      $body$status_note\n")
+    if !g.shift.is_empty() {
+        out.push_str("      value changed: ${trunc_line(g.shift, 140u64)}\n")
+    }
+    if !g.failing_lines_share.is_empty() {
+        out.push_str("      failing lines share: ${trunc_line(g.failing_lines_share, 140u64)}\n")
+    }
+}
+
+priv fn push_digest_pre_onset(mut out: std.bytes.Bytes, lines: [PreOnsetLine]) {
+    if lines.is_empty() { return }
+    out.push_str("\none-off lines in the minute before it:\n")
+    for p in lines {
+        let parts: Vec<str> = ["new", p.service.clone(), p.level.clone(), "0 -> ${p.inc_count} lines"]
+        if !p.ts.is_empty() { parts.push("since ${digest_clock(p.ts)}") }
+        if p.line_no > 0u64 { parts.push("line ${p.line_no}") }
+        out.push_str("${std.text.join(parts, "  ")}\n")
+        out.push_str("      ${trunc_line(p.message, 150u64)}\n")
+    }
+}
+
+priv fn cmp_digest_score(a: ReceiptGroup, b: ReceiptGroup) -> Ordering {
+    cmp_score_desc(a.score, a.inc_count, b.score, b.inc_count)
+}
+
+priv fn push_digest_mixed(mut out: std.bytes.Bytes, mut mixed: Vec<ReceiptGroup>) {
+    if mixed.is_empty() { return }
+    mixed.sort_by({ a, b => cmp_mixed_groups(a, b) })
+    out.push_str("\nbaselines disagree:\n")
+    let cap = if mixed.len() < 3u64 { mixed.len() } else { 3u64 }
+    for i in 0u64..cap { push_digest_group(mut out, mixed[i]) }
+}
+
+priv fn push_digest_footer(mut out: std.bytes.Bytes, receipts_path: str) {
+    if !receipts_path.is_empty() {
+        out.push_str("\nbloodtrail show --receipts $receipts_path <ID> prints one item in full. Order in time is a hint, not proof of cause.\n")
+    } else {
+        out.push_str("\nOrder in time is a hint, not proof of cause.\n")
+    }
+}
+
+priv fn push_digest_weak_or_mixed(mut out: std.bytes.Bytes, groups: [ReceiptGroup]) {
+    let weak: Vec<ReceiptGroup> = []
+    let mixed: Vec<ReceiptGroup> = []
+    for g in groups {
+        if g.template.trim().is_empty() || g.bucket == "stable" { continue }
+        if g.bucket == "mixed" { mixed.push(g.clone()) } else { weak.push(g.clone()) }
+    }
+    weak.sort_by({ a, b => cmp_digest_score(a, b) })
+    if weak.is_empty() {
+        out.push_str("\nno clear change\n")
+    } else {
+        out.push_str("\nno clear change (${weak.len()} weak group(s) below evidence threshold):\n")
+        let cap = if weak.len() < 5u64 { weak.len() } else { 5u64 }
+        for i in 0u64..cap { push_digest_group(mut out, weak[i]) }
+    }
+    push_digest_mixed(mut out, mut mixed)
+}
+
+priv fn push_digest_strong(mut out: std.bytes.Bytes, rep: DiffReport) {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0u64..rep.groups.len() {
+        if !rep.groups[i].template.trim().is_empty() {
+            by_id.insert(rep.groups[i].id.clone(), i)
+        }
+    }
+    let shown: Set<str> = Set.new()
+    out.push_str("\nchanged first (in order):\n")
+    let e_cap = if rep.summary.earliest_changed_ids.len() < 5u64 { rep.summary.earliest_changed_ids.len() } else { 5u64 }
+    for i in 0u64..e_cap {
+        let id = rep.summary.earliest_changed_ids[i]
+        if by_id.get_cloned(id) is .Some(gi) {
+            push_digest_group(mut out, rep.groups[gi])
+            shown.insert(id.clone())
+        }
+    }
+    push_digest_pre_onset(mut out, rep.pre_onset_lines.view_of())
+
+    let rest: Vec<ReceiptGroup> = []
+    let mixed: Vec<ReceiptGroup> = []
+    for g in rep.groups {
+        if g.template.trim().is_empty() || shown.contains(g.id) || g.bucket == "stable" { continue }
+        if g.bucket == "mixed" {
+            mixed.push(g.clone())
+        } else if g.strong_evidence {
+            rest.push(g.clone())
+        }
+    }
+    if !rest.is_empty() {
+        rest.sort_by({ a, b => cmp_digest_score(a, b) })
+        out.push_str("\nother strong changes:\n")
+        let cap = if rest.len() < 7u64 { rest.len() } else { 7u64 }
+        for i in 0u64..cap { push_digest_group(mut out, rest[i]) }
+    }
+    push_digest_mixed(mut out, mut mixed)
+}
+
+pub fn render_digest_report(rep: DiffReport, receipts_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = rep.summary
+    out.push_str("status ${status_label(s.status)}: ${s.new_groups} new, ${s.surged_groups} surged, ${s.quiet_groups} went quiet, ${s.shifted_groups} changed values\n")
+    if !s.status_reason.is_empty() {
+        out.push_str("note: ${s.status_reason}\n")
+    }
+    if s.change_predates_window {
+        out.push_str("note: change predates the incident window\n")
+    }
+    if s.status == DiffStatus.no_data || s.status == DiffStatus.unrecognized_format {
+        out.push_str("\ncannot confirm healthy logs (${status_label(s.status)}: ${s.status_reason})\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
+    }
+    if s.clear_change {
+        push_digest_strong(mut out, rep)
+    } else {
+        push_digest_weak_or_mixed(mut out, rep.groups.view_of())
+    }
+    if !rep.mismatches.is_empty() {
+        out.push_str("\ndoes not line up:\n")
+        for mm in rep.mismatches { out.push_str("  $mm\n") }
+    }
+    push_digest_footer(mut out, receipts_path)
     try { out.to_str()? } catch { std.Malformed { .. } => "bloodtrail: non-UTF8 output\n" }
 }
